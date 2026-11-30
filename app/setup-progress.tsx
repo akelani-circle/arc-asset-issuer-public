@@ -30,8 +30,8 @@ import { ConnectWalletButton } from "./connect-wallet";
 import { StepList, statusAt } from "./step-list";
 import { useWallet } from "./wallet";
 
-// Each deployment and CCTP setup transaction on one network. An interrupted setup resumes from
-// the first undone step.
+// Each step that deploys the token on one network. An interrupted setup resumes from the first
+// undone step.
 export function SetupProgress({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
   const { runningSetups, failures } = useAssetStore();
   const key = setupKey(asset.id, chain.id);
@@ -49,10 +49,11 @@ export function SetupProgress({ asset, chain }: { asset: SavedAsset; chain: Chai
           const transactionHash = index < finished ? setup.transactions[index] : index === finished && sent;
           return {
             label: step.label,
-            description: step.chain.name,
+            // Where the transaction lands: a remote deploy is sent on Arc.
+            description: step.network.name,
             status: statusAt(index, finished, running),
             action: transactionHash && (
-              <ExplorerLink href={transactionUrl(step.chain, transactionHash)} value={transactionHash} />
+              <ExplorerLink href={transactionUrl(step.network, transactionHash)} value={transactionHash} />
             ),
           };
         })}

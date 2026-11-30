@@ -23,13 +23,12 @@
 import { decodeAbiParameters, isAddressEqual, type Address, type Hash } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it, vi } from "vitest";
-import { balanceOn, setupOn, type AssetConfig, type SavedAsset } from "@/lib/assets";
+import { balanceOn, setupOn, supplyOnNetworks, type AssetConfig, type SavedAsset } from "@/lib/assets";
 import { ARC_TESTNET, type Chain } from "@/lib/chains";
 import { CROSS_CHAIN_TRANSFER_TOPIC, MESSAGE_RECEIVED_TOPIC } from "./abis";
-import { communityTokenAbi } from "./artifacts";
 import { CROSS_CHAIN_TOKEN_SERVICE, MESSAGE_TRANSMITTER } from "./config";
 import { packAddress } from "./encoding";
-import { readHoldings, reconcileSupply } from "./holdings";
+import { readHoldings } from "./holdings";
 import { createIris } from "./iris";
 import { mintOnce, sendIssuerMint } from "./mint";
 import { advanceTransfer, sendTransfer, TransferSentError, type TransferOrder } from "./transfer";
@@ -150,21 +149,14 @@ describe.each(testnetDestinations())("between Arc Testnet and $name", (destinati
     log(`burn ${explorerLink(destination, inboundBurn)}`);
     await deliver(transfers, inbound, asset, destination, ARC_TESTNET);
 
-    const holdings = await readHoldings(asset.deployments, [account.address], wagmiConfig);
-    const read = { ...holdings, symbol: asset.symbol };
+    const deployments = await readHoldings(asset.deployments, [account.address], wagmiConfig);
+    const read = { deployments, symbol: asset.symbol };
     expect(balanceOn(read, ARC_TESTNET.id, account.address)).toBe(tokens(850));
     expect(balanceOn(read, destination.id, account.address)).toBe(tokens(150));
-    expect(holdings.deployments.map((deployment) => deployment.supply)).toEqual([tokens(850), tokens(150)]);
-    expect(holdings.inTransit).toBe(BigInt(0));
-    const issued = await publicClient.readContract({
-      address: asset.deployments[0].tokenAddress,
-      abi: communityTokenAbi,
-      functionName: "issuedSupply",
-    });
-    expect(issued).toBe(tokens(1000));
-    expect(reconcileSupply({ inTransit: holdings.inTransit, inTransitKnown: transfers.inTransitKnown(asset.id) })).toEqual({
-      kind: "reconciled",
-    });
+    expect(deployments.map((deployment) => deployment.supply)).toEqual([tokens(850), tokens(150)]);
+    // Both transfers delivered, so nothing is in transit and the networks hold all that was minted.
+    expect(transfers.inTransitKnown(asset.id)).toBe(BigInt(0));
+    expect(supplyOnNetworks({ deployments })).toBe(tokens(1000));
   });
 
   it("finds a burn whose save was lost and delivers it, without burning again", { timeout: RESUME_TIMEOUT_MS }, async () => {
@@ -194,10 +186,10 @@ describe.each(testnetDestinations())("between Arc Testnet and $name", (destinati
 
     expect((await burnEventAddress(ARC_TESTNET, lostBurn)).toLowerCase()).toBe(packAddress(recipient).toLowerCase());
     await deliver(transfers, order, asset, ARC_TESTNET, destination);
-    const holdings = await readHoldings(asset.deployments, [account.address, recipient], wagmiConfig);
-    const read = { ...holdings, symbol: asset.symbol };
+    const deployments = await readHoldings(asset.deployments, [account.address, recipient], wagmiConfig);
+    const read = { deployments, symbol: asset.symbol };
     expect(balanceOn(read, ARC_TESTNET.id, account.address)).toBe(BigInt(0));
     expect(balanceOn(read, destination.id, recipient)).toBe(tokens(10));
-    expect(holdings.inTransit).toBe(BigInt(0));
+    expect(transfers.inTransitKnown(asset.id)).toBe(BigInt(0));
   });
 });

@@ -16,7 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { Hash, PublicClient, ReplacementReason } from "viem";
+import type { Address, Hash, PublicClient, ReplacementReason } from "viem";
 import type { Config } from "wagmi";
 import { getPublicClient, getWalletClient, switchChain } from "wagmi/actions";
 import type { Chain } from "@/lib/chains";
@@ -70,4 +70,19 @@ export async function waitForSent(client: PublicClient, hash: Hash, timeout?: nu
   });
   if (replacement.reason && replacement.reason !== "repriced") throw new ReplacedError(replacement.reason);
   return receipt;
+}
+
+// A transaction still waiting in the mempool isn't in the logs yet, so a search for a landed one
+// could miss it, and sending again could pay twice. `what` names what it may be.
+export async function checkNothingPending(config: Config, chain: Chain, sender: Address, what: string) {
+  const client = publicFor(config, chain);
+  const [landed, pending] = await Promise.all([
+    client.getTransactionCount({ address: sender, blockTag: "latest" }),
+    client.getTransactionCount({ address: sender, blockTag: "pending" }),
+  ]);
+  if (pending > landed) {
+    throw new Error(
+      `A transaction from your wallet is still pending on ${chain.name}, and it may be ${what}. Wait for it to land, then try again.`,
+    );
+  }
 }

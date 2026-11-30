@@ -17,47 +17,33 @@
  */
 
 // Gas budgeted for transactions that can't be estimated ahead, per chain, rounded up from what
-// they used onchain. Setup's steps can't be estimated before the token exists, and a transfer's
-// before its approval lands.
+// they used onchain. A transfer's can't be estimated before its approval lands, and a remote
+// deploy's needs its fee in the wallet first.
 
 import type { Chain, ChainId } from "@/lib/chains";
 
+// A transfer, on its source chain.
 export type MeasuredGas = {
-  // Setup. Registering deploys the TokenManager, so it costs the most.
-  register: bigint;
-  grantBridge: bigint;
-  rateLimit: bigint;
-  // A transfer, on its source chain.
   approve: bigint;
   crossChainTransfer: bigint;
 };
 
-// Measured in the first testnet runs: Sepolia's register used 2,510,587, its setRateLimit
-// 146,421 and its crossChainTransfer 435,370; Arc's used about 490k, 63k and 357,983.
+// Measured in the first testnet runs: Sepolia's crossChainTransfer used 435,370.
 const ETHEREUM_SEPOLIA_GAS: MeasuredGas = {
-  register: BigInt(2_600_000),
-  grantBridge: BigInt(150_000),
-  rateLimit: BigInt(150_000),
   approve: BigInt(60_000),
   crossChainTransfer: BigInt(440_000),
 };
 
 const MEASURED_GAS: Partial<Record<ChainId, MeasuredGas>> = {
+  // Arc's crossChainTransfer used 357,983.
   "arc-testnet": {
-    register: BigInt(500_000),
-    grantBridge: BigInt(60_000),
-    rateLimit: BigInt(70_000),
     approve: BigInt(60_000),
     crossChainTransfer: BigInt(360_000),
   },
   "ethereum-sepolia": ETHEREUM_SEPOLIA_GAS,
-  // Base Sepolia's register used 494,353, its grant 47,939 and its setRateLimit 63,301; an approve
-  // 46,937 and a crossChainTransfer 356,621. Its L1 data fee was under 50,000 wei a transaction,
-  // far less than the rounding up.
+  // Base Sepolia's approve used 46,937 and its crossChainTransfer 356,621. Its L1 data fee was
+  // under 50,000 wei a transaction, far less than the rounding up.
   "base-sepolia": {
-    register: BigInt(500_000),
-    grantBridge: BigInt(50_000),
-    rateLimit: BigInt(70_000),
     approve: BigInt(60_000),
     crossChainTransfer: BigInt(360_000),
   },
@@ -67,3 +53,7 @@ const MEASURED_GAS: Partial<Record<ChainId, MeasuredGas>> = {
 export function measuredGas(chain: Pick<Chain, "id">): MeasuredGas {
   return MEASURED_GAS[chain.id] ?? ETHEREUM_SEPOLIA_GAS;
 }
+
+// deployRemoteCrossChainToken on Arc, which sends every remote deploy. Arc Testnet's explorer
+// showed 306,204 to 306,228 used on 2026-11-20, a little more for a longer name and symbol.
+export const DEPLOY_REMOTE_GAS = BigInt(350_000);

@@ -23,7 +23,7 @@ import { measuredGas } from "./gas";
 describe("measuredGas", () => {
   it("gives a measured chain its own gas", () => {
     expect(measuredGas(ARC_TESTNET).crossChainTransfer).toBe(BigInt(360_000));
-    expect(measuredGas(ETHEREUM_SEPOLIA).register).toBe(BigInt(2_600_000));
+    expect(measuredGas(ETHEREUM_SEPOLIA).crossChainTransfer).toBe(BigInt(440_000));
     expect(measuredGas(BASE_SEPOLIA).crossChainTransfer).toBe(BigInt(360_000));
   });
 

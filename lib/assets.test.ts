@@ -18,17 +18,28 @@
 
 import { describe, expect, it } from "vitest";
 import type { Hash } from "viem";
-import { balanceOf, balanceOn, enabledChains, isChainEnabled, isSetupComplete, setupStepsOn, type Asset } from "./assets";
+import {
+  balanceOf,
+  balanceOn,
+  enabledChains,
+  isChainEnabled,
+  isSetupComplete,
+  setupStepsOn,
+  supplyOnNetworks,
+  type Asset,
+} from "./assets";
 import { ARBITRUM_SEPOLIA, ARC_TESTNET, BASE_SEPOLIA } from "./chains";
 
 const HASH: Hash = `0x${"ab".repeat(32)}`;
-const SET_UP = { transactions: [HASH, HASH, HASH, HASH], sent: null };
+// Every step done: Arc's deploy, or another network's remote deploy and its delivery.
+const ARC_SET_UP = { transactions: [HASH], sent: null };
+const NETWORK_SET_UP = { transactions: [HASH, HASH], sent: null };
 
 describe("isChainEnabled", () => {
   it("is true once every step on that chain is confirmed", () => {
     const asset = {
       setups: {
-        [ARC_TESTNET.id]: SET_UP,
+        [ARC_TESTNET.id]: ARC_SET_UP,
         [BASE_SEPOLIA.id]: { transactions: [HASH], sent: { transactionHash: HASH, state: "pending" } },
       },
     } as const;
@@ -41,26 +52,51 @@ describe("isChainEnabled", () => {
 
 describe("enabledChains", () => {
   it("lists only the fully set-up chains", () => {
-    const asset = { setups: { [ARC_TESTNET.id]: SET_UP, [BASE_SEPOLIA.id]: SET_UP, [ARBITRUM_SEPOLIA.id]: { transactions: [HASH], sent: null } } };
+    const asset = {
+      setups: { [ARC_TESTNET.id]: ARC_SET_UP, [BASE_SEPOLIA.id]: NETWORK_SET_UP, [ARBITRUM_SEPOLIA.id]: ARC_SET_UP },
+    };
     expect(enabledChains(asset)).toEqual([ARC_TESTNET.id, BASE_SEPOLIA.id]);
   });
 });
 
 describe("isSetupComplete", () => {
   it("depends on Arc only, since minting happens there", () => {
-    expect(isSetupComplete({ setups: { [ARC_TESTNET.id]: SET_UP } })).toBe(true);
-    expect(isSetupComplete({ setups: { [BASE_SEPOLIA.id]: SET_UP } })).toBe(false);
+    expect(isSetupComplete({ setups: { [ARC_TESTNET.id]: ARC_SET_UP } })).toBe(true);
+    expect(isSetupComplete({ setups: { [BASE_SEPOLIA.id]: NETWORK_SET_UP } })).toBe(false);
   });
 });
 
 describe("setupStepsOn", () => {
-  it("gives every chain the same four steps", () => {
-    expect(setupStepsOn(BASE_SEPOLIA).map((step) => [step.chain.id, step.kind])).toEqual([
-      [BASE_SEPOLIA.id, "deploy"],
-      [BASE_SEPOLIA.id, "register"],
-      [BASE_SEPOLIA.id, "grant-bridge"],
-      [BASE_SEPOLIA.id, "rate-limit"],
+  it("deploys on Arc in one step there", () => {
+    expect(setupStepsOn(ARC_TESTNET).map((step) => [step.chain.id, step.network.id, step.kind])).toEqual([
+      [ARC_TESTNET.id, ARC_TESTNET.id, "deploy"],
     ]);
+  });
+
+  it("deploys on another network from Arc, then waits for the delivery on that network", () => {
+    expect(setupStepsOn(BASE_SEPOLIA).map((step) => [step.chain.id, step.network.id, step.kind])).toEqual([
+      [BASE_SEPOLIA.id, ARC_TESTNET.id, "deploy-remote"],
+      [BASE_SEPOLIA.id, BASE_SEPOLIA.id, "deliver"],
+    ]);
+  });
+
+  // private.setup_step_count in the native deployment migration checks the same counts.
+  it("matches the step counts the database checks", () => {
+    expect(setupStepsOn(ARC_TESTNET)).toHaveLength(1);
+    expect(setupStepsOn(ARBITRUM_SEPOLIA)).toHaveLength(2);
+  });
+});
+
+describe("supplyOnNetworks", () => {
+  it("adds every network's supply, leaving out saved transfers in transit", () => {
+    const deployment = (supply: bigint) => ({
+      chainId: ARC_TESTNET.id,
+      tokenAddress: "0x9b2eb67a98df1938fcc91aca53bb1f0d2024eca8",
+      supply,
+      balances: {},
+    } as const);
+    const asset = { deployments: [deployment(BigInt(70)), deployment(BigInt(20))], inTransitKnown: BigInt(10) };
+    expect(supplyOnNetworks(asset)).toBe(BigInt(90));
   });
 });
 

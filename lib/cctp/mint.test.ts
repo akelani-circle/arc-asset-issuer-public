@@ -21,7 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IssuerMintActivity, MintState } from "@/lib/activity";
 import type { SavedAsset } from "@/lib/assets";
 import { ARC_TESTNET } from "@/lib/chains";
-import { communityTokenAbi } from "./artifacts";
+import { crossChainTokenAbi } from "./abis";
 import { decodeSent, fakeChains, revertWith, walletOn, type FakeNode, type SentTransaction } from "./fake-chain";
 import {
   estimateMintCost,
@@ -86,7 +86,7 @@ describe("sendIssuerMint", () => {
 
   it("stops a wallet that isn't the issuer before it signs anything", async () => {
     arc.read.mockImplementation((call) => {
-      throw revertWith(communityTokenAbi, "MintNotAllowed", [call.from]);
+      throw revertWith(crossChainTokenAbi, "NotMinter", [call.from]);
     });
     await expect(sendIssuerMint(asset, RECIPIENT, BigInt(1000), wagmiConfig)).rejects.toThrow(
       "Only the issuer wallet can mint MEME",

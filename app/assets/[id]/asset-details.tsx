@@ -19,12 +19,11 @@
 "use client";
 
 import { useIsFetching, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle, DataTransferBoth, InfoCircle, Plus, Refresh, WarningTriangle } from "iconoir-react";
+import { DataTransferBoth, InfoCircle, Plus, Refresh, WarningTriangle } from "iconoir-react";
 import Link from "next/link";
 import { useState } from "react";
 import { isAddressEqual, type Address } from "viem";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -35,11 +34,10 @@ import {
   isSetupComplete,
   supplyOnNetworks,
   totalBalance,
-  totalSupply,
   type Asset,
 } from "@/lib/assets";
 import type { TransferActivity } from "@/lib/activity";
-import { inFlightTransfersSentBy, reconcileSupply, type SupplyReconciliation } from "@/lib/cctp/holdings";
+import { inFlightTransfersSentBy } from "@/lib/cctp/holdings";
 import { holderRoutes } from "@/lib/cctp/routes";
 import { ARC_TESTNET, DESTINATION_CHAINS, findChain } from "@/lib/chains";
 import { formatAssetAmount } from "@/lib/format";
@@ -195,13 +193,16 @@ function SupplyCard({ asset, transfers, viewer }: SupplyCardProps) {
               {format(deployment.supply)}
             </DetailRow>
           ))}
-          <DetailRow label="In transit between chains">{format(asset.inTransit)}</DetailRow>
-          {deployed && <DetailRow label="In transfers made here">{format(asset.inTransitKnown)}</DetailRow>}
-          <DetailRow label="Total supply">{format(totalSupply(asset))}</DetailRow>
+          <DetailRow label="Supply on all networks">{format(supplyOnNetworks(asset))}</DetailRow>
         </DetailList>
-        {deployed && <Reconciliation asset={asset} transfers={transfers} viewer={viewer} />}
+        <DetailList>
+          <DetailRow label="In transit, from saved transfers">{format(asset.inTransitKnown)}</DetailRow>
+        </DetailList>
+        {deployed && <YourTransfersInFlight transfers={transfers} viewer={viewer} />}
         <p className="text-muted-foreground">
-          New supply is only minted on {ARC_TESTNET.name}.
+          New supply is only minted on {ARC_TESTNET.name}. Supply on all networks is read from the
+          chains. In transit counts transfers saved in this app, which aren&apos;t checked onchain, so it
+          isn&apos;t added to it.
         </p>
       </CardContent>
     </Card>
@@ -246,74 +247,24 @@ function CheckAgainButton() {
   );
 }
 
-function Reconciliation({ asset, transfers, viewer }: SupplyCardProps) {
-  const result = reconcileSupply(asset);
-  if (result.kind === "reconciled") {
-    return (
-      <Badge variant="success">
-        <CheckCircle data-icon="inline-start" />
-        Reconciled
-      </Badge>
-    );
-  }
-  if (result.kind === "supply-above-issued") return <SupplyAboveIssuedAlert asset={asset} excess={result.excess} />;
-  return <SavedTransfersNotice asset={asset} result={result} transfers={transfers} viewer={viewer} />;
-}
-
-// Read only from the chains, so no saved row can raise it.
-function SupplyAboveIssuedAlert({ asset, excess }: { asset: Asset; excess: bigint }) {
-  const format = (amount: bigint) => formatAssetAmount(amount, asset);
-  return (
-    <Alert variant="destructive">
-      <WarningTriangle />
-      <AlertTitle>Supply doesn&apos;t reconcile</AlertTitle>
-      <AlertDescription>
-        The networks hold {format(supplyOnNetworks(asset))}, which is {format(excess)} more than the{" "}
-        {format(totalSupply(asset))} issued on {ARC_TESTNET.name}.
-      </AlertDescription>
-      <AlertAction>
-        <CheckAgainButton />
-      </AlertAction>
-    </Alert>
-  );
-}
-
-type SavedTransfersNoticeProps = SupplyCardProps & {
-  result: Extract<SupplyReconciliation, { kind: "transfers-exceed-in-transit" }>;
-};
-
-// Any signed-in wallet can save a transfer row, and a transfer Circle delivered stays in flight
-// until its sender next opens the app. So this is a notice about the saved rows, not a supply fault.
-function SavedTransfersNotice({ asset, result, transfers, viewer }: SavedTransfersNoticeProps) {
-  const format = (amount: bigint) => formatAssetAmount(amount, asset);
+// A transfer Circle delivered stays in flight here until its sender next opens it, so the
+// sender is pointed to theirs.
+function YourTransfersInFlight({ transfers, viewer }: Omit<SupplyCardProps, "asset">) {
   const yours = viewer ? inFlightTransfersSentBy(transfers, viewer) : [];
+  if (yours.length === 0) return null;
   return (
     <Alert>
       <InfoCircle />
-      <AlertTitle>Saved transfers are ahead of the chains</AlertTitle>
+      <AlertTitle>Your transfers in flight</AlertTitle>
       <AlertDescription>
-        <p>
-          Transfers saved here have {format(asset.inTransitKnown)} in flight, {format(result.unaccounted)} more than
-          the {format(asset.inTransit)} missing from the networks. These numbers come from saved transfers, which
-          aren&apos;t checked onchain. Circle may already have delivered some of them: a transfer stays in flight
-          here until its sender next opens the app, and this clears then.
-        </p>
-        {yours.length > 0 && (
-          <p>
-            {yours.length === 1
-              ? "You sent one of these transfers. Open it in Activity to finish it."
-              : `You sent ${yours.length} of these transfers. Open them in Activity to finish them.`}
-          </p>
-        )}
+        {yours.length === 1
+          ? "You sent one transfer that's still in transit here. Open it in Activity to finish it."
+          : `You sent ${yours.length} transfers that are still in transit here. Open them in Activity to finish them.`}
       </AlertDescription>
       <AlertAction>
-        {yours.length > 0 ? (
-          <Link href={ACTIVITY_PATH} className={buttonVariants({ variant: "outline", size: "sm" })}>
-            Open Activity
-          </Link>
-        ) : (
-          <CheckAgainButton />
-        )}
+        <Link href={ACTIVITY_PATH} className={buttonVariants({ variant: "outline", size: "sm" })}>
+          Open Activity
+        </Link>
       </AlertAction>
     </Alert>
   );

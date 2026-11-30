@@ -52,6 +52,15 @@ type QuoteInput = {
   recipient: Address;
 };
 
+// The token and the way its message goes. All a deploy quote needs.
+type QuoteRoute = Pick<QuoteInput, "crossChainId" | "source" | "destination">;
+
+// What a quote is for: its route, amount and the params of the FORWARD it asks for.
+type QuoteRequest = { route: QuoteRoute; amount: bigint; forward: object };
+
+// Iris refuses a zero amount, and a deploy moves none. Circle's quickstart asks with 1.
+const DEPLOYMENT_QUOTE_AMOUNT = BigInt(1);
+
 // Iris is rate limiting or briefly overloaded: not a rejection, and worth another try.
 export class IrisBusyError extends Error {
   constructor(cause: unknown) {
@@ -168,30 +177,19 @@ function parseFoundMessage(body: unknown, { source, destination }: Route): Found
 }
 
 export function createIris(fetcher: typeof fetch = fetch) {
-  async function requestQuote(input: QuoteInput, forward: boolean) {
-    const requests = forward
-      ? [
-          {
-            type: "FORWARD",
-            params: {
-              msgType: "TransferMessage",
-              destinationAddress: input.recipient,
-            },
-          },
-        ]
-      : [];
-    const { crossChainId, source, destination } = input;
+  async function requestQuote({ route, amount, forward }: QuoteRequest, withForward: boolean) {
+    const { crossChainId, source, destination } = route;
     return send(
       fetcher,
       `${IRIS_URL}/v2/quote/cctpx/${crossChainId}/${source.cctpDomain}/${destination.cctpDomain}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        // Standard finality only: custom tokens have no FX symbol, so PRE_FINALITY never applies.
+        // Standard finality only: a new token has no FX symbol, so PRE_FINALITY never applies.
         body: JSON.stringify({
-          amount: input.amount.toString(),
+          amount: amount.toString(),
           feeToken: NO_FEE_TOKEN,
-          requests,
+          requests: withForward ? [{ type: "FORWARD", params: forward }] : [],
         }),
       },
     );
@@ -201,13 +199,14 @@ export function createIris(fetcher: typeof fetch = fetch) {
     return new IrisBusyError(await peekJson(response));
   }
 
-  async function quote(input: QuoteInput): Promise<Quote> {
-    let response = await requestQuote(input, true);
+  // Asks for Circle to deliver the message, and on a route that can't forward, for a quote the
+  // user delivers themselves.
+  async function requestForwardedQuote(request: QuoteRequest): Promise<Quote> {
+    let response = await requestQuote(request, true);
     if (BUSY_QUOTE_STATUSES.includes(response.status)) throw await busy(response);
     if (!response.ok) {
       const body = await peekJson(response);
-      // Some routes can't forward. Ask once more for a quote the user delivers themselves.
-      if (isForwardRejection(response.status, body)) response = await requestQuote(input, false);
+      if (isForwardRejection(response.status, body)) response = await requestQuote(request, false);
     }
     if (BUSY_QUOTE_STATUSES.includes(response.status)) throw await busy(response);
     if (!response.ok) {
@@ -222,6 +221,23 @@ export function createIris(fetcher: typeof fetch = fetch) {
       throw unreachable(new Error(`Iris answered ${response.status}`));
     }
     return parseQuote(await readJson(response));
+  }
+
+  function quote(input: QuoteInput) {
+    return requestForwardedQuote({
+      route: input,
+      amount: input.amount,
+      forward: { msgType: "TransferMessage", destinationAddress: input.recipient },
+    });
+  }
+
+  // The fee for deploying the token on the destination, sent from the source.
+  function quoteDeployment(route: QuoteRoute) {
+    return requestForwardedQuote({
+      route,
+      amount: DEPLOYMENT_QUOTE_AMOUNT,
+      forward: { msgType: "DeployTokenMessage", autoExecuteHookData: false },
+    });
   }
 
   // Asked on the route's source; the message must also go to the route's destination.
@@ -241,5 +257,5 @@ export function createIris(fetcher: typeof fetch = fetch) {
     return parseFoundMessage(await readJson(response), route);
   }
 
-  return { quote, findMessage };
+  return { quote, quoteDeployment, findMessage };
 }

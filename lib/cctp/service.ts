@@ -16,7 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Reads from Circle's CCTP contracts and the app's token contracts.
+// Reads from Circle's CCTP contracts.
 
 import {
   BaseError,
@@ -26,7 +26,6 @@ import {
   type PublicClient,
 } from "viem";
 import { crossChainTokenServiceAbi, tokenManagerAbi } from "./abis";
-import { communityTokenAbi } from "./artifacts";
 import { CROSS_CHAIN_TOKEN_SERVICE } from "./config";
 
 // A contract revert, or, given a name, only that custom error.
@@ -64,9 +63,4 @@ export function readRegisteredToken(client: PublicClient, crossChainId: Hex) {
 
 export function readRateLimit(client: PublicClient, tokenManager: Address) {
   return client.readContract({ address: tokenManager, abi: tokenManagerAbi, functionName: "rateLimit" });
-}
-
-// The one address the token lets mint and burn for CCTP, or the zero address before it's set.
-export function readBridge(client: PublicClient, token: Address) {
-  return client.readContract({ address: token, abi: communityTokenAbi, functionName: "bridge" });
 }

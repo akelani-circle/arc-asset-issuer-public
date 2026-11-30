@@ -24,16 +24,18 @@ export const CROSS_CHAIN_TOKEN_SERVICE = "0x63753E722bd2C2A5DF6EE19C5106662208B8
 // CCTP's MessageTransmitterV2, which delivers attested messages. The same address on every testnet.
 export const MESSAGE_TRANSMITTER = "0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275";
 
-// TokenManagerType.BURN_MINT: the TokenManager burns on the source and mints on the destination.
-export const BURN_MINT = 1;
+// TokenManagerType.NATIVE_CROSSCHAIN_TOKEN: the service deploys the token, and its TokenManager burns
+// on the source and mints on the destination. Remote deploys accept no other type.
+export const NATIVE_CROSSCHAIN_TOKEN = 0;
 
-// Every TokenManager starts at a zero rate limit, which blocks all transfers.
+// Set at deploy on every chain. A zero rate limit would block all transfers.
 export const DEFAULT_RATE_LIMIT_WHOLE_TOKENS = BigInt(1_000_000);
 
 // No cap on a single transfer. Circle's docs disagree on what 0 means, so it's never used.
 export const NO_TRANSFER_CAP = maxUint256;
 
-// CCTP's standard finality. Custom tokens have no fast transfer, so it's the only threshold used.
+// CCTP's standard finality. A new token has no fast transfer until Circle sets up its pricing, so
+// it's the only threshold used.
 export const STANDARD_FINALITY = 2000;
 
 // Circle's attestation and fee-quote API for testnet. It allows cross-origin calls, so the browser

@@ -24,6 +24,7 @@ import type { Address, Hash } from "viem";
 import { useConfig } from "wagmi";
 import type { IssuerMintActivity, TransferActivity } from "@/lib/activity";
 import type { SavedAsset } from "@/lib/assets";
+import { isForwardDelivered, isForwarding } from "@/lib/cctp/delivery";
 import { createIris } from "@/lib/cctp/iris";
 import {
   finishMint,
@@ -36,8 +37,6 @@ import {
 import { computeCrossChainId, continueSetup } from "@/lib/cctp/setup";
 import {
   advanceTransfer,
-  isForwardDelivered,
-  isForwarding,
   quoteTransfer,
   sendTransfer,
   type DeliveryRecords,
@@ -168,7 +167,7 @@ type AssetStore = {
 const AssetStoreContext = createContext<AssetStore | null>(null);
 
 // Circle's attestation and fee-quote API. It allows cross-origin calls, so the browser asks it directly.
-const iris = createIris();
+export const iris = createIris();
 
 // Saves every step to the database, so progress survives a refresh. Setup runs for real on
 // every network, minting on Arc, and a transfer from its burn to its delivery.
@@ -292,7 +291,7 @@ export function AssetStoreProvider({ children }: { children: React.ReactNode }) 
         findUnsaved: findUnsavedStep,
         rememberUnsaved: rememberUnsavedStep,
         forgetUnsaved: forgetUnsavedStep,
-      }),
+      }, iris),
     );
   }
 

@@ -28,7 +28,6 @@ import {
   inFlightTransfersSentBy,
   MAX_HOLDERS_READ,
   readHoldings,
-  reconcileSupply,
 } from "./holdings";
 
 const ARC_TOKEN: Address = "0x9b2eb67a98df1938fcc91aca53bb1f0d2024eca8";
@@ -43,13 +42,12 @@ const IN_FLIGHT_TOTALS_MIGRATION = new URL(
   import.meta.url,
 );
 
-type TokenState = { supply: bigint; issued?: bigint; balances: Partial<Record<Address, bigint>> };
+type TokenState = { supply: bigint; balances: Partial<Record<Address, bigint>> };
 
 // Answers for the token deployed on the node's chain.
 function deployToken(node: FakeNode, token: TokenState) {
   node.read.mockImplementation(({ functionName, args }) => {
     if (functionName === "totalSupply") return token.supply;
-    if (functionName === "issuedSupply") return token.issued;
     const [holder] = args;
     if (functionName === "balanceOf" && typeof holder === "string") return token.balances[getAddress(holder)] ?? BigInt(0);
     throw new Error(`Unexpected read ${functionName}`);
@@ -92,36 +90,19 @@ describe("readHoldings", () => {
   });
 
 
-  it("reads supply and balances on Arc, with nothing in transit", async () => {
-    deployToken(chains.arc, { supply: BigInt(100), issued: BigInt(100), balances: { [getAddress(HOLDER)]: BigInt(100) } });
+  it("reads supply and balances on Arc", async () => {
+    deployToken(chains.arc, { supply: BigInt(100), balances: { [getAddress(HOLDER)]: BigInt(100) } });
     const holdings = await readHoldings([{ chainId: ARC_TESTNET.id, tokenAddress: ARC_TOKEN }], [ISSUER, HOLDER], chains.wagmiConfig);
-    expect(holdings).toEqual({
-      deployments: [{
-        chainId: ARC_TESTNET.id,
-        tokenAddress: ARC_TOKEN,
-        supply: BigInt(100),
-        balances: { [getAddress(ISSUER)]: BigInt(0), [getAddress(HOLDER)]: BigInt(100) },
-      }],
-      inTransit: BigInt(0),
-    });
+    expect(holdings).toEqual([{
+      chainId: ARC_TESTNET.id,
+      tokenAddress: ARC_TOKEN,
+      supply: BigInt(100),
+      balances: { [getAddress(ISSUER)]: BigInt(0), [getAddress(HOLDER)]: BigInt(100) },
+    }]);
   });
 
-  it("counts what was issued but isn't on any chain as in transit", async () => {
-    deployToken(chains.arc, { supply: BigInt(70), issued: BigInt(100), balances: {} });
-    deployToken(chains.base, { supply: BigInt(20), balances: {} });
-    const holdings = await readHoldings(
-      [
-        { chainId: ARC_TESTNET.id, tokenAddress: ARC_TOKEN },
-        { chainId: BASE_SEPOLIA.id, tokenAddress: BASE_TOKEN },
-      ],
-      [HOLDER],
-      chains.wagmiConfig,
-    );
-    expect(holdings.inTransit).toBe(BigInt(10));
-  });
-
-  it("reads every network's token, counting the rest of what was issued as in transit", async () => {
-    deployToken(chains.arc, { supply: BigInt(50), issued: BigInt(100), balances: {} });
+  it("reads every network's token", async () => {
+    deployToken(chains.arc, { supply: BigInt(50), balances: {} });
     deployToken(chains.base, { supply: BigInt(20), balances: {} });
     deployToken(chains.arbitrum, { supply: BigInt(10), balances: {} });
     const holdings = await readHoldings(
@@ -133,16 +114,15 @@ describe("readHoldings", () => {
       [HOLDER],
       chains.wagmiConfig,
     );
-    expect(holdings.deployments.map((deployment) => [deployment.chainId, deployment.supply])).toEqual([
+    expect(holdings.map((deployment) => [deployment.chainId, deployment.supply])).toEqual([
       [ARC_TESTNET.id, BigInt(50)],
       [BASE_SEPOLIA.id, BigInt(20)],
       [ARBITRUM_SEPOLIA.id, BigInt(10)],
     ]);
-    expect(holdings.inTransit).toBe(BigInt(20));
   });
 
   it("fails as a whole when one network's read fails, instead of leaving it out", async () => {
-    deployToken(chains.arc, { supply: BigInt(50), issued: BigInt(100), balances: {} });
+    deployToken(chains.arc, { supply: BigInt(50), balances: {} });
     deployToken(chains.base, { supply: BigInt(20), balances: {} });
     chains.arbitrum.read.mockImplementation(() => {
       throw new Error("fetch failed");
@@ -170,70 +150,8 @@ describe("readHoldings", () => {
     ).rejects.toThrow("fetch failed");
   });
 
-  it("reads issued supply and Arc's supply at the same Arc block", async () => {
-    deployToken(chains.arc, { supply: BigInt(80), issued: BigInt(100), balances: {} });
-    deployToken(chains.base, { supply: BigInt(20), balances: {} });
-    chains.arc.blockNumber = BigInt(4242);
-    await readHoldings(
-      [
-        { chainId: ARC_TESTNET.id, tokenAddress: ARC_TOKEN },
-        { chainId: BASE_SEPOLIA.id, tokenAddress: BASE_TOKEN },
-      ],
-      [HOLDER],
-      chains.wagmiConfig,
-    );
-    const blockOf = (functionName: string) =>
-      chains.arc.read.mock.calls.find(([call]) => call.functionName === functionName)?.[0].block;
-    expect(blockOf("issuedSupply")).toBe(BigInt(4242));
-    expect(blockOf("totalSupply")).toBe(BigInt(4242));
-  });
-
-  describe("when the networks seem to hold more than Arc issued", () => {
-    const tokens = [
-      { chainId: ARC_TESTNET.id, tokenAddress: ARC_TOKEN },
-      { chainId: BASE_SEPOLIA.id, tokenAddress: BASE_TOKEN },
-    ];
-    const issuedReads = () =>
-      chains.arc.read.mock.calls.filter(([call]) => call.functionName === "issuedSupply").length;
-
-    it("reads once more, and shows the second read, when a transfer was counted on both chains", async () => {
-      deployToken(chains.arc, { supply: BigInt(80), issued: BigInt(100), balances: {} });
-      // Base's mint was read before Arc's newer block showed the burn. Read again, Arc shows it.
-      const arcSupplies = [BigInt(80), BigInt(70)];
-      const arcRead = chains.arc.read.getMockImplementation();
-      chains.arc.read.mockImplementation((call) =>
-        call.functionName === "totalSupply" ? (arcSupplies.shift() ?? BigInt(70)) : arcRead?.(call),
-      );
-      deployToken(chains.base, { supply: BigInt(30), balances: {} });
-      const holdings = await readHoldings(tokens, [HOLDER], chains.wagmiConfig);
-      expect(holdings.inTransit).toBe(BigInt(0));
-      expect(holdings.deployments.map((deployment) => deployment.supply)).toEqual([BigInt(70), BigInt(30)]);
-      expect(issuedReads()).toBe(2);
-      expect(reconcileSupply({ inTransit: holdings.inTransit, inTransitKnown: BigInt(0) })).toEqual({ kind: "reconciled" });
-    });
-
-    it("flags it when the second read still shows more than was issued", async () => {
-      deployToken(chains.arc, { supply: BigInt(80), issued: BigInt(100), balances: {} });
-      deployToken(chains.base, { supply: BigInt(30), balances: {} });
-      const holdings = await readHoldings(tokens, [HOLDER], chains.wagmiConfig);
-      expect(holdings.inTransit).toBe(BigInt(-10));
-      expect(issuedReads()).toBe(2);
-      expect(reconcileSupply({ inTransit: holdings.inTransit, inTransitKnown: BigInt(0) })).toEqual({
-        kind: "supply-above-issued",
-        excess: BigInt(10),
-      });
-    });
-
-    it("reads only once when nothing reads negative", async () => {
-      deployToken(chains.arc, { supply: BigInt(80), issued: BigInt(100), balances: {} });
-      deployToken(chains.base, { supply: BigInt(20), balances: {} });
-      await readHoldings(tokens, [HOLDER], chains.wagmiConfig);
-      expect(issuedReads()).toBe(1);
-    });
-  });
-
   it("reads nothing before the token is deployed", async () => {
-    await expect(readHoldings([], [ISSUER], chains.wagmiConfig)).resolves.toEqual({ deployments: [], inTransit: BigInt(0) });
+    await expect(readHoldings([], [ISSUER], chains.wagmiConfig)).resolves.toEqual([]);
     expect(chains.arc.read).not.toHaveBeenCalled();
   });
 });
@@ -268,29 +186,5 @@ describe("inFlightTransfersSentBy", () => {
       "mine-delivering",
       "mine-failed",
     ]);
-  });
-});
-
-describe("reconcileSupply", () => {
-  it("reconciles when the transfers in flight explain everything in transit", () => {
-    expect(reconcileSupply({ inTransit: BigInt(20), inTransitKnown: BigInt(20) })).toEqual({ kind: "reconciled" });
-  });
-
-  it("reconciles when more is in transit than the app's transfers, as from a transfer made elsewhere", () => {
-    expect(reconcileSupply({ inTransit: BigInt(20), inTransitKnown: BigInt(5) })).toEqual({ kind: "reconciled" });
-  });
-
-  it("flags transfers in flight that add up to more than is in transit", () => {
-    expect(reconcileSupply({ inTransit: BigInt(20), inTransitKnown: BigInt(30) })).toEqual({
-      kind: "transfers-exceed-in-transit",
-      unaccounted: BigInt(10),
-    });
-  });
-
-  it("flags more supply on the networks than was ever issued", () => {
-    expect(reconcileSupply({ inTransit: BigInt(-5), inTransitKnown: BigInt(0) })).toEqual({
-      kind: "supply-above-issued",
-      excess: BigInt(5),
-    });
   });
 });

@@ -283,6 +283,35 @@ function completeMessage(extra: Record<string, unknown> = {}) {
   };
 }
 
+describe("quoteDeployment", () => {
+  const deployment = { crossChainId: CROSS_CHAIN_ID, source: ARC_TESTNET, destination: BASE_SEPOLIA } as const;
+
+  // Iris refuses a zero amount, and a deploy moves nothing, so it asks with 1.
+  it("asks for Circle to deliver a deploy from Arc to the network, with an amount of 1", async () => {
+    const { fetcher, calls } = fakeFetch(json(quoteBody(true)));
+    const quote = await createIris(fetcher).quoteDeployment(deployment);
+
+    expect(quote).toEqual({ signedQuote: "0xdeadbeef", feeTotal: BigInt(1000), forwarded: true });
+    expect(calls[0].url).toBe(`https://iris-api-sandbox.circle.com/v2/quote/cctpx/${CROSS_CHAIN_ID}/26/6`);
+    expect(requestBody(calls[0])).toEqual({
+      amount: "1",
+      feeToken: zeroAddress,
+      requests: [{ type: "FORWARD", params: { msgType: "DeployTokenMessage", autoExecuteHookData: false } }],
+    });
+  });
+
+  it("asks once more without FORWARD when Iris can't forward on the route, for the wallet to deliver", async () => {
+    const { fetcher, calls } = fakeFetch(
+      json({ errorCode: "FORWARD_NOT_SUPPORTED", error: "Forwarding is not available" }, 400),
+      json(quoteBody(false)),
+    );
+    const quote = await createIris(fetcher).quoteDeployment(deployment);
+
+    expect(quote.forwarded).toBe(false);
+    expect(requestBody(calls[1])).toEqual({ amount: "1", feeToken: zeroAddress, requests: [] });
+  });
+});
+
 describe("findMessage", () => {
   it("asks by the burn transaction on the source domain", async () => {
     const { fetcher, calls } = fakeFetch(json(completeMessage()));

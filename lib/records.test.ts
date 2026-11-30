@@ -190,13 +190,13 @@ describe("toListedRecords", () => {
     const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.mocked(readHoldings)
       .mockRejectedValueOnce(new Error(CAPPED))
-      .mockResolvedValue({ deployments: [], inTransit: BigInt(0) });
+      .mockResolvedValue([]);
     const records = await toListedRecords([assetRow(ASSET_ID, "capped"), assetRow(OTHER_ASSET_ID, "fine")], null);
     const [capped, fine] = records.map((record) => record.asset);
     expect(hasHoldings(capped)).toBe(false);
     expect(!hasHoldings(capped) && capped.holdingsError).toEqual(new Error(CAPPED));
     expect(hasHoldings(fine)).toBe(true);
-    expect(hasHoldings(fine) && fine.inTransit).toBe(BigInt(0));
+    expect(hasHoldings(fine) && fine.deployments).toEqual([]);
     // The raw error is kept for debugging.
     expect(logged).toHaveBeenCalledWith(new Error(CAPPED));
     logged.mockRestore();
@@ -204,7 +204,7 @@ describe("toListedRecords", () => {
 
   it("lists the launch, then each network whose setup started, from its first saved step", async () => {
     sumsRead();
-    vi.mocked(readHoldings).mockResolvedValue({ deployments: [], inTransit: BigInt(0) });
+    vi.mocked(readHoldings).mockResolvedValue([]);
     const row = assetRow(ASSET_ID, "networked");
     row.setup_transactions.push(
       { chain: "base-sepolia", step: 1, transaction_hash: BASE_RESENT, token_address: null, state: "pending", created_at: "2026-10-28T09:05:00Z" },
@@ -219,7 +219,7 @@ describe("toListedRecords", () => {
 
   it("fails the whole list when the in-flight sums can't be read", async () => {
     sumsRead(new PostgrestError({ message: "connection reset", details: "", hint: "", code: "" }));
-    vi.mocked(readHoldings).mockResolvedValue({ deployments: [], inTransit: BigInt(0) });
+    vi.mocked(readHoldings).mockResolvedValue([]);
     await expect(toListedRecords([assetRow(ASSET_ID, "fine")], null)).rejects.toThrow("connection reset");
   });
 });

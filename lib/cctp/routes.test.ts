@@ -101,7 +101,8 @@ describe("isRoute", () => {
 describe("holderRoutes", () => {
   const HOLDER: Address = "0x2F12BD0F9dE5B3490e77Bf1871F736954610B78c";
   const HASH: Hash = `0x${"ab".repeat(32)}`;
-  const SET_UP = { transactions: [HASH, HASH, HASH, HASH], sent: null };
+  const ARC_SET_UP = { transactions: [HASH], sent: null };
+  const NETWORK_SET_UP = { transactions: [HASH, HASH], sent: null };
 
   function deployment(chainId: ChainId, balance: bigint | undefined) {
     return {
@@ -114,7 +115,7 @@ describe("holderRoutes", () => {
 
   function assetHolding(arc: bigint | undefined, base: bigint | undefined): Pick<Asset, "setups" | "deployments"> {
     return {
-      setups: { [ARC_TESTNET.id]: SET_UP, [BASE_SEPOLIA.id]: SET_UP },
+      setups: { [ARC_TESTNET.id]: ARC_SET_UP, [BASE_SEPOLIA.id]: NETWORK_SET_UP },
       deployments: [deployment(ARC_TESTNET.id, arc), deployment(BASE_SEPOLIA.id, base)],
     };
   }
@@ -132,7 +133,7 @@ describe("holderRoutes", () => {
   });
 
   it("has no routes before the issuer enables a network", () => {
-    const asset = { setups: { [ARC_TESTNET.id]: SET_UP }, deployments: [deployment(ARC_TESTNET.id, BigInt(5))] };
+    const asset = { setups: { [ARC_TESTNET.id]: ARC_SET_UP }, deployments: [deployment(ARC_TESTNET.id, BigInt(5))] };
     expect(holderRoutes(asset, HOLDER)).toEqual([]);
   });
 

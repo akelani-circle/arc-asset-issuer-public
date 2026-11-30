@@ -17,32 +17,43 @@
  */
 
 import {
-  encodeDeployData,
+  encodeAbiParameters,
+  getAbiItem,
   getAddress,
   maxUint256,
-  size,
-  zeroAddress,
+  toEventSelector,
   type Address,
   type Hash,
   type Hex,
 } from "viem";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { setupOn, type AssetConfig, type ChainSetup, type SavedAsset, type SetupStepState } from "@/lib/assets";
 import { ARC_TESTNET, BASE_SEPOLIA, type Chain, type ChainId } from "@/lib/chains";
 import { crossChainTokenServiceAbi } from "./abis";
-import { communityTokenAbi, communityTokenBytecode, rwaTokenAbi, rwaTokenBytecode } from "./artifacts";
-import { CROSS_CHAIN_TOKEN_SERVICE } from "./config";
+import { CROSS_CHAIN_TOKEN_SERVICE, MESSAGE_TRANSMITTER } from "./config";
+import { packAddress } from "./encoding";
 import {
   decodeSent,
   fakeChains,
   revertWith,
   walletOn,
   type ContractCall,
+  type FakeLog,
   type FakeNode,
   type SentTransaction,
 } from "./fake-chain";
+import { DEPLOY_REMOTE_GAS } from "./gas";
+import type { FoundMessage, Quote } from "./iris";
 import { findTokenManager } from "./service";
-import { computeCrossChainId, continueSetup, estimateSetupCost, sendSetupStep } from "./setup";
+import {
+  computeCrossChainId,
+  continueSetup,
+  deploymentParams,
+  estimateLaunchCost,
+  estimateNetworkCost,
+  sendSetupStep,
+  type SetupIris,
+} from "./setup";
 import { publicFor, walletFor } from "./wallet";
 
 vi.mock("./wallet", async (importOriginal) => ({
@@ -51,19 +62,22 @@ vi.mock("./wallet", async (importOriginal) => ({
 }));
 
 const ISSUER: Address = "0x2F12BD0F9dE5B3490e77Bf1871F736954610B78c";
-const TOKEN: Address = "0xcb33f3ddee40e4fcbccdfa67cd821e8ee346050c";
+const TOKEN = getAddress("0xcb33f3ddee40e4fcbccdfa67cd821e8ee346050c");
 const TOKEN_MANAGER = getAddress("0x046e0672bebdf0b4c7c62504d162b58ecc705007");
 const CROSS_CHAIN_ID: Hex = "0x532ac314e8a331188800dfbe333ac4b7ec8be2384311ed534390ff4823d3e93b";
 const SALT: Hex = `0x${"5a".repeat(32)}`;
 const DEPLOY_SALT: Hex = `0x${"de".repeat(32)}`;
 const DEPLOY_HASH: Hash = `0x${"d1".repeat(32)}`;
 const SENT_HASH: Hash = `0x${"e2".repeat(32)}`;
-const REGISTER_HASH: Hash = `0x${"f3".repeat(32)}`;
-const GRANT_HASH: Hash = `0x${"b5".repeat(32)}`;
+const REMOTE_DEPLOY_HASH: Hash = `0x${"f3".repeat(32)}`;
+const FORWARD_HASH: Hash = `0x${"b5".repeat(32)}`;
 const RESENT_HASH: Hash = `0x${"c6".repeat(32)}`;
 const SPED_UP_HASH: Hash = `0x${"a4".repeat(32)}`;
-const BASE_TOKEN: Address = "0x5d2b7c4e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c";
-const BASE_DEPLOY_HASH: Hash = `0x${"9b".repeat(32)}`;
+const NONCE: Hex = `0x${"77".repeat(32)}`;
+const FEE = BigInt(270_788_000_000_000_000);
+const QUOTE: Quote = { signedQuote: "0x0102", feeTotal: FEE, forwarded: true };
+// Arc's gas token has 18 decimals, so this is plenty for the fee and gas.
+const FUNDED = BigInt(10) ** BigInt(18);
 
 const COMMUNITY: AssetConfig = { type: "community", name: "Meme", symbol: "MEME", description: "A test token", decimals: 6 };
 
@@ -74,24 +88,14 @@ function setupsOn(chain: Chain, transactions: Hash[], sent: ChainSetup["sent"] =
   return { [chain.id]: { transactions, sent } };
 }
 
-function arcSetup(asset: SavedAsset) {
-  return setupOn(asset, ARC_TESTNET.id);
-}
-
 const NOT_DEPLOYED: Progress = { setups: {}, deployments: [] };
-const DEPLOYED: Progress = {
+// Arc is done, so other networks can be enabled.
+const ARC_ENABLED: Progress = {
   setups: setupsOn(ARC_TESTNET, [DEPLOY_HASH]),
   deployments: [{ chainId: ARC_TESTNET.id, tokenAddress: TOKEN }],
 };
-// Only the rate limit is left.
-const BRIDGED: Progress = { ...DEPLOYED, setups: setupsOn(ARC_TESTNET, [DEPLOY_HASH, REGISTER_HASH, GRANT_HASH]) };
-// Arc is done, so other networks can be enabled.
-const ARC_ENABLED: Progress = { ...DEPLOYED, setups: setupsOn(ARC_TESTNET, [DEPLOY_HASH, REGISTER_HASH, GRANT_HASH, SENT_HASH]) };
-// Arc is done and the token is deployed on Base Sepolia.
-const BASE_DEPLOYED: Progress = {
-  setups: { ...ARC_ENABLED.setups, ...setupsOn(BASE_SEPOLIA, [BASE_DEPLOY_HASH]) },
-  deployments: [...ARC_ENABLED.deployments, { chainId: BASE_SEPOLIA.id, tokenAddress: BASE_TOKEN }],
-};
+// The remote deploy to Base Sepolia landed on Arc; Circle's delivery is next.
+const BASE_SENT: Progress = { ...ARC_ENABLED, setups: { ...ARC_ENABLED.setups, ...setupsOn(BASE_SEPOLIA, [REMOTE_DEPLOY_HASH]) } };
 
 function makeAsset(progress: Progress = NOT_DEPLOYED, config: AssetConfig = COMMUNITY): SavedAsset {
   return {
@@ -106,40 +110,42 @@ function makeAsset(progress: Progress = NOT_DEPLOYED, config: AssetConfig = COMM
   };
 }
 
-type ChainState = { registered: boolean; registeredToken: Address; bridgeSet: boolean; rateLimit: bigint };
-
-// Answers the reads and simulations setup makes, from the token's setup state on the chain.
-function answerSetupReads(node: FakeNode, state: () => ChainState) {
+// Answers the reads and simulations setup makes. `deployed` says whether the token is on the
+// node's chain yet, and `delivered` whether the remote deploy's message was used there.
+function answerSetupReads(node: FakeNode, state: { deployed: () => boolean; delivered?: () => boolean }) {
   node.read.mockImplementation(({ functionName, args }: ContractCall) => {
     if (functionName === "customTokenDeploySalt") return DEPLOY_SALT;
     if (functionName === "crossChainTokenId") return args[1] === DEPLOY_SALT ? CROSS_CHAIN_ID : SALT;
     if (functionName === "resolveTokenManager") {
-      if (state().registered) return TOKEN_MANAGER;
+      if (state.deployed()) return TOKEN_MANAGER;
       throw revertWith(crossChainTokenServiceAbi, "TokenNotRegistered", [CROSS_CHAIN_ID]);
     }
-    if (functionName === "resolveTokenAddress") return state().registeredToken;
-    if (functionName === "bridge") return state().bridgeSet ? TOKEN_MANAGER : zeroAddress;
-    if (functionName === "rateLimit") return state().rateLimit;
-    if (functionName === "registerCustomToken") return CROSS_CHAIN_ID;
-    if (functionName === "setBridge" || functionName === "setRateLimit") return undefined;
+    if (functionName === "resolveTokenAddress") return TOKEN;
+    if (functionName === "deployCrossChainToken" || functionName === "deployRemoteCrossChainToken") return CROSS_CHAIN_ID;
+    if (functionName === "usedNonces") return state.delivered?.() ? BigInt(1) : BigInt(0);
+    if (functionName === "receiveMessage") return true;
     throw new Error(`Unexpected read ${functionName}`);
   });
+}
+
+// Iris's answer once it attested the remote deploy, with Circle's forward as given.
+function attested(forward: Partial<Extract<FoundMessage, { state: "attested" }>> = {}): FoundMessage {
+  return {
+    state: "attested",
+    message: "0xabcd",
+    attestation: "0xef01",
+    nonce: NONCE,
+    forwardHash: null,
+    forwarded: true,
+    forwardState: null,
+    ...forward,
+  };
 }
 
 let chains: ReturnType<typeof fakeChains>;
 let arc: FakeNode;
 let base: FakeNode;
-
-// A chain where the token is deployed and, unless told otherwise, nothing else has happened.
-function setUpChain(state: Partial<ChainState> = {}, node: FakeNode = arc) {
-  answerSetupReads(node, () => ({
-    registered: false,
-    registeredToken: node === base ? BASE_TOKEN : TOKEN,
-    bridgeSet: false,
-    rateLimit: BigInt(0),
-    ...state,
-  }));
-}
+let iris: { quoteDeployment: Mock<SetupIris["quoteDeployment"]>; findMessage: Mock<SetupIris["findMessage"]> };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -147,9 +153,15 @@ beforeEach(() => {
   arc = chains.arc;
   base = chains.base;
   arc.nextHash.mockReturnValue(SENT_HASH);
-  arc.receipt.contractAddress = TOKEN;
   base.nextHash.mockReturnValue(SENT_HASH);
-  base.receipt.contractAddress = BASE_TOKEN;
+  arc.nativeBalance = FUNDED;
+  // The token appears on Arc once the deploy is sent. Base waits for the delivery.
+  answerSetupReads(arc, { deployed: () => arc.sent.length > 0 });
+  answerSetupReads(base, { deployed: () => false });
+  iris = {
+    quoteDeployment: vi.fn<SetupIris["quoteDeployment"]>(async () => QUOTE),
+    findMessage: vi.fn<SetupIris["findMessage"]>(async () => attested({ forwardHash: FORWARD_HASH, forwardState: "COMPLETE" })),
+  };
   // The wallet signs on whichever chain it's asked for.
   vi.mocked(walletFor).mockImplementation(async (_config, chain) =>
     walletOn(chain.id === BASE_SEPOLIA.id ? base : arc, ISSUER),
@@ -162,19 +174,19 @@ function arcClient() {
   return publicFor(chains.wagmiConfig, ARC_TESTNET);
 }
 
-// The one transaction the wallet sent, decoded.
-function onlySent() {
-  expect(arc.sent).toHaveLength(1);
-  return { to: arc.sent[0].to, ...decodeSent(arc.sent[0]) };
+// The one transaction the wallet sent on the node, decoded.
+function onlySent(node: FakeNode = arc) {
+  expect(node.sent).toHaveLength(1);
+  return { to: node.sent[0].to, value: node.sent[0].value, ...decodeSent(node.sent[0]) };
 }
 
 describe("findTokenManager", () => {
-  it("is null when the token isn't registered on the chain", async () => {
-    setUpChain({ registered: false });
+  it("is null when the token isn't deployed on the chain", async () => {
+    answerSetupReads(arc, { deployed: () => false });
     await expect(findTokenManager(arcClient(), CROSS_CHAIN_ID)).resolves.toBeNull();
   });
 
-  it("rethrows a failed read instead of reporting the token as unregistered", async () => {
+  it("rethrows a failed read instead of reporting the token as missing", async () => {
     arc.read.mockImplementation(() => {
       throw new Error("fetch failed");
     });
@@ -183,136 +195,173 @@ describe("findTokenManager", () => {
 });
 
 describe("computeCrossChainId", () => {
-  it("derives the ID from the custom-token deploy salt, not the raw salt", async () => {
-    setUpChain();
+  it("derives the ID from the deploy salt, not the raw salt", async () => {
     await expect(computeCrossChainId(arcClient(), ISSUER, SALT)).resolves.toBe(CROSS_CHAIN_ID);
   });
 });
 
-describe("sendSetupStep", () => {
-  it("deploys a community token with Arc as its home chain and returns the hash it sent", async () => {
-    setUpChain();
-    const result = await sendSetupStep(makeAsset(), ARC_TESTNET, 0, chains.wagmiConfig);
-    expect(arc.sent).toEqual([{
-      from: ISSUER,
-      to: undefined,
-      value: BigInt(0),
-      data: encodeDeployData({
-        abi: communityTokenAbi,
-        bytecode: communityTokenBytecode,
-        args: ["Meme", "MEME", 6, ISSUER, BigInt(ARC_TESTNET.network.id)],
-      }),
-    }]);
-    expect(result).toBe(SENT_HASH);
+describe("deploymentParams", () => {
+  const issuer = packAddress(ISSUER);
+  const limits = { rateLimit: BigInt(1_000_000) * BigInt(10) ** BigInt(6), maxTransferAmount: maxUint256 };
+
+  it("makes the issuer Arc's token owner and minter, and its TokenManager's owner and operator", () => {
+    expect(deploymentParams(makeAsset(), ARC_TESTNET)).toEqual({
+      tokenManagerType: 0,
+      tokenManagerOwner: issuer,
+      tokenManagerOperator: issuer,
+      tokenOwner: issuer,
+      tokenMinter: issuer,
+      tokenManagerSettings: limits,
+    });
   });
 
-  it("deploys a real-world asset token with its asset details", async () => {
-    setUpChain();
+  // An ownerless token can never be given an owner who could add a minter.
+  it("leaves another network's token with no owner and no minter, so only Arc issues supply", () => {
+    expect(deploymentParams(makeAsset(), BASE_SEPOLIA)).toEqual({
+      tokenManagerType: 0,
+      tokenManagerOwner: issuer,
+      tokenManagerOperator: issuer,
+      tokenOwner: "0x",
+      tokenMinter: "0x",
+      tokenManagerSettings: limits,
+    });
+  });
+});
+
+describe("sendSetupStep", () => {
+  it("deploys on Arc through CCTP's service, paying only gas, and returns the hash it sent", async () => {
+    const result = await sendSetupStep(makeAsset(), ARC_TESTNET, 0, chains.wagmiConfig, iris);
+    const sent = onlySent();
+    expect(sent.to).toBe(CROSS_CHAIN_TOKEN_SERVICE);
+    expect(sent.value).toBe(BigInt(0));
+    if (sent.functionName !== "deployCrossChainToken") throw new Error(`Sent ${sent.functionName}`);
+    expect(sent.args).toEqual([SALT, "Meme", "MEME", 6, deploymentParams(makeAsset(), ARC_TESTNET)]);
+    expect(arc.sent[0].from).toBe(ISSUER);
+    expect(result).toBe(SENT_HASH);
+    expect(iris.quoteDeployment).not.toHaveBeenCalled();
+  });
+
+  it("deploys a real-world asset the same way, with its details kept off the chain", async () => {
     const realWorld: AssetConfig = {
       ...COMMUNITY,
       type: "real-world",
-      realWorld: {
-        issuerName: "Demo Treasury LLC",
-        category: "Treasury bills",
-        underlyingDescription: "Simulated T-bills",
-        documentUrl: null,
-      },
+      realWorld: { issuerName: "Demo Treasury LLC", category: "Treasury bills", underlyingDescription: "Simulated T-bills", documentUrl: null },
     };
-    await sendSetupStep(makeAsset(NOT_DEPLOYED, realWorld), ARC_TESTNET, 0, chains.wagmiConfig);
-    const info = {
-      issuerName: "Demo Treasury LLC",
-      category: "Treasury bills",
-      underlyingDescription: "Simulated T-bills",
-      documentUrl: "",
-    };
-    expect(arc.sent[0].data).toBe(
-      encodeDeployData({
-        abi: rwaTokenAbi,
-        bytecode: rwaTokenBytecode,
-        args: ["Meme", "MEME", 6, ISSUER, BigInt(ARC_TESTNET.network.id), info],
-      }),
-    );
-  });
-
-  it("registers as a custom BURN_MINT token owned by the issuer, with no transfer cap", async () => {
-    setUpChain();
-    await sendSetupStep(makeAsset(DEPLOYED), ARC_TESTNET, 1, chains.wagmiConfig);
+    await sendSetupStep(makeAsset(NOT_DEPLOYED, realWorld), ARC_TESTNET, 0, chains.wagmiConfig, iris);
     const sent = onlySent();
-    expect(sent.to).toBe(CROSS_CHAIN_TOKEN_SERVICE);
-    if (sent.functionName !== "registerCustomToken") throw new Error(`Sent ${sent.functionName}`);
-    const [salt, token, params] = sent.args;
-    expect(salt).toBe(SALT);
-    expect(token).toBe(getAddress(TOKEN));
-    expect(params.tokenManagerType).toBe(1);
-    expect(size(params.tokenManagerOwner)).toBe(20);
-    expect(params.tokenManagerOperator).toBe(params.tokenManagerOwner);
-    expect(params.tokenManagerSettings).toEqual({ rateLimit: BigInt(0), maxTransferAmount: maxUint256 });
-  });
-
-  it("signs each write with the connected wallet's own account", async () => {
-    setUpChain({ registered: true });
-    for (const step of [1, 2, 3]) await sendSetupStep(makeAsset(DEPLOYED), ARC_TESTNET, step, chains.wagmiConfig);
-    expect(arc.sent.map((transaction) => transaction.from)).toEqual([ISSUER, ISSUER, ISSUER]);
-  });
-
-  it("refuses to set up another network before Arc is enabled, before asking the wallet", async () => {
-    setUpChain({}, base);
-    await expect(sendSetupStep(makeAsset(DEPLOYED), BASE_SEPOLIA, 0, chains.wagmiConfig)).rejects.toThrow(
-      "Finish setting MEME up on Arc Testnet",
-    );
-    expect(walletFor).not.toHaveBeenCalled();
-    expect(base.sent).toHaveLength(0);
-  });
-
-  it("deploys on another network with Arc still the home chain", async () => {
-    setUpChain({}, base);
-    await sendSetupStep(makeAsset(ARC_ENABLED), BASE_SEPOLIA, 0, chains.wagmiConfig);
-    expect(arc.sent).toHaveLength(0);
-    expect(base.sent[0].data).toBe(
-      encodeDeployData({
-        abi: communityTokenAbi,
-        bytecode: communityTokenBytecode,
-        args: ["Meme", "MEME", 6, ISSUER, BigInt(ARC_TESTNET.network.id)],
-      }),
-    );
+    if (sent.functionName !== "deployCrossChainToken") throw new Error(`Sent ${sent.functionName}`);
+    expect(sent.args.slice(0, 4)).toEqual([SALT, "Meme", "MEME", 6]);
   });
 
   it("refuses to sign with a wallet account other than the issuer", async () => {
-    setUpChain({ registered: true });
     vi.mocked(walletFor).mockResolvedValue(walletOn(arc, "0x1111111111111111111111111111111111111111"));
-    await expect(sendSetupStep(makeAsset(DEPLOYED), ARC_TESTNET, 1, chains.wagmiConfig)).rejects.toThrow(
+    await expect(sendSetupStep(makeAsset(), ARC_TESTNET, 0, chains.wagmiConfig, iris)).rejects.toThrow(
       `Switch your wallet to the issuer account ${ISSUER}`,
     );
     expect(arc.sent).toHaveLength(0);
   });
 
-  it("sets the TokenManager as the token's one bridge", async () => {
-    setUpChain({ registered: true });
-    await sendSetupStep(makeAsset(DEPLOYED), ARC_TESTNET, 2, chains.wagmiConfig);
-    const sent = onlySent();
-    expect(sent.to).toBe(TOKEN);
-    if (sent.functionName !== "setBridge") throw new Error(`Sent ${sent.functionName}`);
-    expect(sent.args[0]).toBe(TOKEN_MANAGER);
+  it("refuses to set up another network before Arc is enabled, before asking the wallet", async () => {
+    await expect(sendSetupStep(makeAsset(), BASE_SEPOLIA, 0, chains.wagmiConfig, iris)).rejects.toThrow(
+      "Finish setting MEME up on Arc Testnet",
+    );
+    expect(walletFor).not.toHaveBeenCalled();
+    expect(arc.sent).toHaveLength(0);
   });
 
-  it("sets a rate limit of a million whole tokens", async () => {
-    setUpChain({ registered: true });
-    await sendSetupStep(makeAsset(DEPLOYED), ARC_TESTNET, 3, chains.wagmiConfig);
+  it("sends another network's deploy from Arc, paying Circle's quoted fee and refunding to the issuer", async () => {
+    await sendSetupStep(makeAsset(ARC_ENABLED), BASE_SEPOLIA, 0, chains.wagmiConfig, iris);
+    expect(iris.quoteDeployment).toHaveBeenCalledWith({ crossChainId: CROSS_CHAIN_ID, source: ARC_TESTNET, destination: BASE_SEPOLIA });
+    expect(base.sent).toHaveLength(0);
     const sent = onlySent();
-    expect(sent.to).toBe(TOKEN_MANAGER);
-    if (sent.functionName !== "setRateLimit") throw new Error(`Sent ${sent.functionName}`);
-    expect(sent.args[0]).toBe(BigInt(1_000_000) * BigInt(10) ** BigInt(6));
+    expect(sent.to).toBe(CROSS_CHAIN_TOKEN_SERVICE);
+    expect(sent.value).toBe(FEE);
+    if (sent.functionName !== "deployRemoteCrossChainToken") throw new Error(`Sent ${sent.functionName}`);
+    expect(sent.args).toEqual([
+      SALT,
+      BASE_SEPOLIA.cctpDomain,
+      "Meme",
+      "MEME",
+      6,
+      deploymentParams(makeAsset(), BASE_SEPOLIA),
+      { signedQuote: QUOTE.signedQuote, refundAddress: ISSUER },
+    ]);
   });
 
-  // Steps 2 and 3 give the TokenManager rights, so neither runs for another token's ID.
-  it.each([2, 3])("refuses step %i when the cross-chain ID is registered to another token", async (step) => {
-    setUpChain({ registered: true, registeredToken: "0x1111111111111111111111111111111111111111" });
-    await expect(sendSetupStep(makeAsset(DEPLOYED), ARC_TESTNET, step, chains.wagmiConfig)).rejects.toThrow(
-      "registered to another token",
+  it("stops before signing when the wallet can't pay Circle's fee and the gas on Arc", async () => {
+    arc.nativeBalance = FEE;
+    await expect(sendSetupStep(makeAsset(ARC_ENABLED), BASE_SEPOLIA, 0, chains.wagmiConfig, iris)).rejects.toThrow(
+      /Deploying on Base Sepolia needs .* USDC on Arc Testnet for Circle's fee and gas/,
     );
     expect(arc.sent).toHaveLength(0);
   });
 
+  it("returns Circle's delivery once the message is used on the network, sending nothing", async () => {
+    answerSetupReads(base, { deployed: () => true, delivered: () => true });
+    const result = await sendSetupStep(makeAsset(BASE_SENT), BASE_SEPOLIA, 1, chains.wagmiConfig, iris);
+    expect(result).toBe(FORWARD_HASH);
+    expect(iris.findMessage).toHaveBeenCalledWith({ source: ARC_TESTNET, destination: BASE_SEPOLIA }, REMOTE_DEPLOY_HASH);
+    expect(arc.sent).toHaveLength(0);
+    expect(base.sent).toHaveLength(0);
+  });
+
+  it("waits on Circle while it forwards, then returns its delivery", async () => {
+    let checks = 0;
+    // The remote deploy landed just now, so Circle is still inside its forward window.
+    arc.timestampOf.mockReturnValue(BigInt(Math.floor(Date.now() / 1000)));
+    answerSetupReads(base, { deployed: () => false, delivered: () => ++checks > 1 });
+    iris.findMessage
+      .mockResolvedValueOnce(attested())
+      .mockResolvedValue(attested({ forwardHash: FORWARD_HASH, forwardState: "COMPLETE" }));
+    const result = await sendSetupStep(makeAsset(BASE_SENT), BASE_SEPOLIA, 1, chains.wagmiConfig, iris, { pollIntervalMs: 0 });
+    expect(result).toBe(FORWARD_HASH);
+    expect(base.sent).toHaveLength(0);
+  });
+
+  it("delivers from the wallet when Circle doesn't forward the deploy", async () => {
+    base.nativeBalance = FUNDED;
+    iris.findMessage.mockResolvedValue(attested({ forwarded: false }));
+    const result = await sendSetupStep(makeAsset(BASE_SENT), BASE_SEPOLIA, 1, chains.wagmiConfig, iris);
+    expect(result).toBe(SENT_HASH);
+    const sent = onlySent(base);
+    expect(sent.to).toBe(MESSAGE_TRANSMITTER);
+    if (sent.functionName !== "receiveMessage") throw new Error(`Sent ${sent.functionName}`);
+    expect(sent.args).toEqual(["0xabcd", "0xef01"]);
+  });
+
+  it("delivers from the wallet once Circle's forward times out", async () => {
+    base.nativeBalance = FUNDED;
+    iris.findMessage.mockResolvedValue(attested());
+    await sendSetupStep(makeAsset(BASE_SENT), BASE_SEPOLIA, 1, chains.wagmiConfig, iris, { forwardTimeoutMs: 0 });
+    expect(onlySent(base).functionName).toBe("receiveMessage");
+  });
+
+  it("delivers right away on a resume once the forward window since the remote deploy has passed", async () => {
+    base.nativeBalance = FUNDED;
+    // Circle still says it's forwarding, but the deploy landed 11 minutes ago.
+    arc.timestampOf.mockReturnValue(BigInt(Math.floor(Date.now() / 1000) - 11 * 60));
+    iris.findMessage.mockResolvedValue(attested());
+    await sendSetupStep(makeAsset(BASE_SENT), BASE_SEPOLIA, 1, chains.wagmiConfig, iris);
+    expect(onlySent(base).functionName).toBe("receiveMessage");
+  });
+
+  it("won't deliver again while a delivery from the wallet is still pending", async () => {
+    base.nativeBalance = FUNDED;
+    base.nonces.pending = base.nonces.latest + 1;
+    iris.findMessage.mockResolvedValue(attested({ forwarded: false }));
+    await expect(sendSetupStep(makeAsset(BASE_SENT), BASE_SEPOLIA, 1, chains.wagmiConfig, iris)).rejects.toThrow(
+      "still pending on Base Sepolia, and it may be this delivery",
+    );
+    expect(base.sent).toHaveLength(0);
+  });
+
+  it("says what gas is needed when the wallet can't pay to deliver", async () => {
+    iris.findMessage.mockResolvedValue(attested({ forwarded: true, forwardState: "FAILED" }));
+    await expect(sendSetupStep(makeAsset(BASE_SENT), BASE_SEPOLIA, 1, chains.wagmiConfig, iris)).rejects.toThrow(
+      /Delivering needs .* ETH on Base Sepolia for gas/,
+    );
+    expect(base.sent).toHaveLength(0);
+  });
 });
 
 describe("continueSetup", () => {
@@ -372,95 +421,85 @@ describe("continueSetup", () => {
     };
   }
 
-  // The register transaction, logged by the service for this token.
-  function registerLog() {
-    return { transactionHash: REGISTER_HASH, topics: [`0x${"00".repeat(32)}`, CROSS_CHAIN_ID] satisfies Hex[], data: "0x" as const };
+  const DEPLOYED_EVENT = getAbiItem({ abi: crossChainTokenServiceAbi, name: "CrossChainTokenDeployed" });
+  const STARTED_EVENT = getAbiItem({ abi: crossChainTokenServiceAbi, name: "CrossChainTokenDeploymentStarted" });
+
+  // The token ID topic first, after the event's own, as Arc's logs serve them.
+  function tokenTopics(event: typeof DEPLOYED_EVENT | typeof STARTED_EVENT, tokenId: Hex = CROSS_CHAIN_ID): Hex[] {
+    return [toEventSelector(event), tokenId];
   }
 
-  // The next send fails, which stops the loop there.
-  function stopAtNextSend() {
-    arc.nextHash.mockImplementation(() => {
-      throw new Error("stop");
-    });
+  // Arc's deploy of this token, logged by the service.
+  function deployedLog(transactionHash: Hash, tokenId?: Hex): FakeLog {
+    const data = encodeAbiParameters(DEPLOYED_EVENT.inputs.slice(1), [TOKEN, "Meme", "MEME", 6]);
+    return { transactionHash, topics: tokenTopics(DEPLOYED_EVENT, tokenId), data };
+  }
+
+  // A remote deploy of this token sent from Arc, logged by the service.
+  function startedLog(transactionHash: Hash, destinationDomain = BASE_SEPOLIA.cctpDomain): FakeLog {
+    const data = encodeAbiParameters(STARTED_EVENT.inputs.slice(1), [
+      destinationDomain,
+      "Meme",
+      "MEME",
+      6,
+      deploymentParams(makeAsset(), BASE_SEPOLIA),
+    ]);
+    return { transactionHash, topics: tokenTopics(STARTED_EVENT), data };
+  }
+
+  function run(store: ReturnType<typeof records>, chain: Chain = ARC_TESTNET) {
+    return continueSetup("asset", chain, chains.wagmiConfig, store, iris, { pollIntervalMs: 0 });
   }
 
   const ASSET_ID = makeAsset().id;
 
-  it("runs every step in order, saving each as sent and then as confirmed", async () => {
+  it("launches on Arc in one step, saved as sent and then confirmed with the token", async () => {
     const store = records(makeAsset());
-    // Each write lands, so the next step's read sees it.
-    answerSetupReads(arc, () => ({
-      registered: arcSetup(store.current()).transactions.length >= 2,
-      registeredToken: TOKEN,
-      bridgeSet: arcSetup(store.current()).transactions.length >= 3,
-      rateLimit: BigInt(0),
-    }));
-    await continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store);
-    expect(store.saveSent.mock.calls.map((call) => [call[1], call[2]])).toEqual([
-      [ARC_TESTNET.id, 0],
-      [ARC_TESTNET.id, 1],
-      [ARC_TESTNET.id, 2],
-      [ARC_TESTNET.id, 3],
-    ]);
-    expect(store.saveProgress.mock.calls.map((call) => [call[2], call[3], call[5]])).toEqual([
-      [0, "confirmed", TOKEN],
-      [1, "confirmed", null],
-      [2, "confirmed", null],
-      [3, "confirmed", null],
-    ]);
+    await run(store);
+    expect(store.saveSent.mock.calls.map((call) => [call[1], call[2], call[3]])).toEqual([[ARC_TESTNET.id, 0, SENT_HASH]]);
+    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "confirmed", SENT_HASH, TOKEN);
+    expect(onlySent().functionName).toBe("deployCrossChainToken");
   });
 
-  it("saves a step as pending the moment it's sent, before it lands", async () => {
-    setUpChain();
+  it("saves the deploy as pending the moment it's sent, before it lands", async () => {
     arc.receipt.error = new Error("fetch failed");
     const store = records(makeAsset());
     // viem keeps retrying a failed lookup for several seconds before it gives up.
     vi.useFakeTimers();
-    const waiting = expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("fetch failed");
+    const waiting = expect(run(store)).rejects.toThrow("fetch failed");
     await vi.runAllTimersAsync();
     await waiting;
     expect(store.saveSent).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, SENT_HASH);
     expect(store.saveProgress).not.toHaveBeenCalled();
   });
 
-  it("waits for a step sent before a refresh instead of sending it again", async () => {
-    setUpChain({ registered: true });
-    stopAtNextSend();
-    const store = records(makeAsset({ ...DEPLOYED, setups: setupsOn(ARC_TESTNET, [DEPLOY_HASH], { transactionHash: REGISTER_HASH, state: "pending" }) }));
-    await expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("stop");
-    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 1, "confirmed", REGISTER_HASH, null);
-    expect(store.saveSent).not.toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 1, expect.anything());
-    expect(onlySent().functionName).toBe("setBridge");
+  it("waits for a deploy sent before a refresh instead of sending it again", async () => {
+    answerSetupReads(arc, { deployed: () => true });
+    const store = records(makeAsset({ ...NOT_DEPLOYED, setups: setupsOn(ARC_TESTNET, [], { transactionHash: DEPLOY_HASH, state: "pending" }) }));
+    await run(store);
+    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "confirmed", DEPLOY_HASH, TOKEN);
+    expect(store.saveSent).not.toHaveBeenCalled();
+    expect(arc.sent).toHaveLength(0);
   });
 
-  it("saves the new hash of a step the wallet sped up", async () => {
-    setUpChain({ registered: true, bridgeSet: true });
+  it("saves the new hash of a deploy the wallet sped up", async () => {
     arc.replace.mockImplementation((sent: SentTransaction) => ({ hash: SPED_UP_HASH, to: sent.to ?? null, data: sent.data, value: BigInt(0) }));
-    const store = records(makeAsset(BRIDGED));
-    await continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store);
-    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 3, "confirmed", SPED_UP_HASH, null);
-  });
-
-  it("saves the token of a deploy the wallet sped up", async () => {
-    setUpChain();
-    arc.replace.mockImplementation((sent: SentTransaction) => ({ hash: SPED_UP_HASH, to: null, data: sent.data, value: BigInt(0) }));
-    stopAtNextSend();
-    arc.nextHash.mockReturnValueOnce(SENT_HASH);
     const store = records(makeAsset());
-    await expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("stop");
+    await run(store);
     expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "confirmed", SPED_UP_HASH, TOKEN);
   });
 
-  it("saves a step the wallet cancelled as reverted, and sends it again on resume", async () => {
-    setUpChain({ registered: true, bridgeSet: true });
+  it("saves a deploy the wallet cancelled as reverted, and sends it again on resume", async () => {
     arc.replace.mockImplementation((sent: SentTransaction) => ({ hash: SPED_UP_HASH, to: sent.from, data: "0x", value: BigInt(0) }));
-    const store = records(makeAsset(BRIDGED));
-    await expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("cancelled in the wallet");
-    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 3, "reverted", SENT_HASH, null);
+    answerSetupReads(arc, { deployed: () => false });
+    const store = records(makeAsset());
+    await expect(run(store)).rejects.toThrow("cancelled in the wallet");
+    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "reverted", SENT_HASH, null);
 
     arc.replace.mockReturnValue(null);
     arc.nextHash.mockReturnValue(RESENT_HASH);
-    await continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store);
+    answerSetupReads(arc, { deployed: () => arc.sent.length > 1 });
+    await run(store);
     expect(store.saveProgress.mock.calls.slice(1).map((call) => [call[3], call[4]])).toEqual([
       ["pending", RESENT_HASH],
       ["confirmed", RESENT_HASH],
@@ -468,176 +507,152 @@ describe("continueSetup", () => {
     expect(store.saveSent).toHaveBeenCalledTimes(1);
   });
 
-  it("saves a step that reverted onchain as reverted, and stops", async () => {
-    setUpChain();
+  it("saves a deploy that reverted onchain as reverted, and stops", async () => {
     arc.receipt.status = "reverted";
-    const store = records(makeAsset(DEPLOYED));
-    await expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("reverted");
-    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 1, "reverted", SENT_HASH, null);
+    const store = records(makeAsset());
+    await expect(run(store)).rejects.toThrow("reverted");
+    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "reverted", SENT_HASH, null);
   });
 
-  it("holds a sent step until it's saved, so a resume saves it instead of sending it again", async () => {
-    setUpChain();
+  it("holds a sent deploy until it's saved, so a resume saves it instead of sending it again", async () => {
     const store = records(makeAsset());
     store.saveSent.mockRejectedValueOnce(new Error("offline"));
-    await expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("offline");
+    await expect(run(store)).rejects.toThrow("offline");
     expect(store.steps[heldKey(ARC_TESTNET.id, 0)]).toBe(SENT_HASH);
 
-    stopAtNextSend();
-    await expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("stop");
+    await run(store);
     expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "confirmed", SENT_HASH, TOKEN);
     expect(store.steps[heldKey(ARC_TESTNET.id, 0)]).toBeUndefined();
-    // The deploy, then the register that stopped the loop. The deploy was never sent again.
-    expect(arc.sent.map((transaction) => transaction.to)).toEqual([undefined, CROSS_CHAIN_TOKEN_SERVICE]);
-  });
-
-  it("ignores a held step that's already saved as reverted, and sends it again", async () => {
-    setUpChain({ registered: true, bridgeSet: true });
-    arc.nextHash.mockReturnValue(RESENT_HASH);
-    const reverted: Progress = {
-      ...BRIDGED,
-      setups: setupsOn(ARC_TESTNET, [DEPLOY_HASH, REGISTER_HASH, GRANT_HASH], { transactionHash: SENT_HASH, state: "reverted" }),
-    };
-    const store = records(makeAsset(reverted), { [heldKey(ARC_TESTNET.id, 3)]: SENT_HASH });
-    await continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store);
-    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 3, "pending", RESENT_HASH, null);
     expect(arc.sent).toHaveLength(1);
   });
 
-  it("saves a step that landed onchain but wasn't saved, without sending it again", async () => {
-    setUpChain({ registered: true });
-    arc.logs.mockReturnValue([registerLog()]);
-    stopAtNextSend();
-    const store = records(makeAsset(DEPLOYED));
-    await expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("stop");
-    expect(store.saveSent).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 1, REGISTER_HASH);
-    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 1, "confirmed", REGISTER_HASH, null);
-    expect(arc.logs).toHaveBeenCalledWith(
-      expect.objectContaining({ address: CROSS_CHAIN_TOKEN_SERVICE, topics: [expect.any(String), CROSS_CHAIN_ID] }),
-    );
-    expect(onlySent().functionName).toBe("setBridge");
+  it("saves a deploy that landed but wasn't saved, from the service's event since the asset was saved", async () => {
+    answerSetupReads(arc, { deployed: () => true });
+    // Ten seconds a block, from 1,000 seconds before the asset was saved. The skew margin is 600.
+    const savedAt = BigInt(makeAsset().createdAt.getTime() / 1000);
+    arc.timestampOf.mockImplementation((block) => savedAt - BigInt(1000) + block * BigInt(10));
+    arc.logs.mockReturnValue([deployedLog(DEPLOY_HASH)]);
+    const store = records(makeAsset());
+    await run(store);
+    expect(arc.sent).toHaveLength(0);
+    expect(arc.logs).toHaveBeenCalledWith(expect.objectContaining({ address: CROSS_CHAIN_TOKEN_SERVICE, fromBlock: BigInt(40) }));
+    expect(store.saveSent).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, DEPLOY_HASH);
+    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "confirmed", DEPLOY_HASH, TOKEN);
   });
 
-  it("searches for a landed step in windows the RPC accepts, however long ago it was", async () => {
-    setUpChain({ registered: true });
-    // Deployed at block 100, resumed 25,000 blocks later; the register landed at block 21,000.
-    arc.blockNumber = BigInt(25_100);
-    arc.logs.mockImplementation(({ fromBlock, toBlock }) => {
-      if (toBlock - fromBlock >= BigInt(10_000)) throw new Error("requested range too large");
-      return fromBlock <= BigInt(21_000) && BigInt(21_000) <= toBlock ? [registerLog()] : [];
-    });
-    stopAtNextSend();
-    const store = records(makeAsset(DEPLOYED));
-    await expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("stop");
-    expect(store.saveSent).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 1, REGISTER_HASH);
+  it("ignores another token's event served by an RPC that skipped the filter", async () => {
+    answerSetupReads(arc, { deployed: () => true });
+    arc.logs.mockReturnValue([deployedLog(DEPLOY_HASH, `0x${"99".repeat(32)}`)]);
+    await expect(run(records(makeAsset()))).rejects.toThrow("couldn't find its transaction");
   });
 
-  // A cached block number can be older than a step that just landed, so the search would miss it.
-  it("searches up to the chain's current block, not a cached one", async () => {
-    setUpChain({ registered: true });
-    await arcClient().getBlockNumber();
-    arc.blockNumber = BigInt(25_100);
-    arc.logs.mockImplementation(({ fromBlock, toBlock }) =>
-      fromBlock <= BigInt(21_000) && BigInt(21_000) <= toBlock ? [registerLog()] : [],
-    );
-    stopAtNextSend();
-    const store = records(makeAsset(DEPLOYED));
-    await expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("stop");
-    expect(store.saveSent).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 1, REGISTER_HASH);
+  it("refuses to send a step while a transaction from the wallet is still pending", async () => {
+    arc.nonces.pending = arc.nonces.latest + 1;
+    const store = records(makeAsset());
+    await expect(run(store)).rejects.toThrow("still pending on Arc Testnet");
+    expect(arc.sent).toHaveLength(0);
   });
 
   it("stops with a clear message when a landed step's transaction can't be found", async () => {
-    setUpChain({ registered: true });
-    const store = records(makeAsset(DEPLOYED));
-    await expect(continueSetup("asset", ARC_TESTNET, chains.wagmiConfig, store)).rejects.toThrow("couldn't find its transaction");
+    answerSetupReads(arc, { deployed: () => true });
+    const store = records(makeAsset());
+    await expect(run(store)).rejects.toThrow("couldn't find its transaction");
     expect(store.saveSent).not.toHaveBeenCalled();
   });
 
-  it("runs another network's four steps on that network, and sends nothing on Arc", async () => {
+  it("enables another network: sends from Arc, then saves Circle's delivery and the token there", async () => {
+    let delivered = false;
+    answerSetupReads(base, { deployed: () => delivered, delivered: () => delivered });
+    iris.findMessage.mockImplementation(async () => {
+      delivered = true;
+      return attested({ forwardHash: FORWARD_HASH, forwardState: "COMPLETE" });
+    });
     const store = records(makeAsset(ARC_ENABLED));
-    const baseDone = () => setupOn(store.current(), BASE_SEPOLIA.id).transactions.length;
-    answerSetupReads(base, () => ({
-      registered: baseDone() >= 2,
-      registeredToken: BASE_TOKEN,
-      bridgeSet: baseDone() >= 3,
-      rateLimit: BigInt(0),
-    }));
-    await continueSetup("asset", BASE_SEPOLIA, chains.wagmiConfig, store);
-    expect(arc.sent).toHaveLength(0);
-    expect(base.sent.map((transaction) => transaction.to)).toEqual([
-      undefined,
-      CROSS_CHAIN_TOKEN_SERVICE,
-      BASE_TOKEN,
-      TOKEN_MANAGER,
+    await run(store, BASE_SEPOLIA);
+    expect(onlySent().functionName).toBe("deployRemoteCrossChainToken");
+    expect(base.sent).toHaveLength(0);
+    expect(store.saveSent.mock.calls.map((call) => [call[1], call[2], call[3]])).toEqual([
+      [BASE_SEPOLIA.id, 0, SENT_HASH],
+      [BASE_SEPOLIA.id, 1, FORWARD_HASH],
     ]);
-    expect(store.saveSent.mock.calls.map((call) => [call[1], call[2]])).toEqual([
-      [BASE_SEPOLIA.id, 0],
-      [BASE_SEPOLIA.id, 1],
-      [BASE_SEPOLIA.id, 2],
-      [BASE_SEPOLIA.id, 3],
+    expect(store.saveProgress.mock.calls.map((call) => [call[1], call[2], call[3], call[5]])).toEqual([
+      [BASE_SEPOLIA.id, 0, "confirmed", null],
+      [BASE_SEPOLIA.id, 1, "confirmed", TOKEN],
     ]);
-    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, BASE_SEPOLIA.id, 0, "confirmed", SENT_HASH, BASE_TOKEN);
     expect(setupOn(store.current(), ARC_TESTNET.id)).toEqual(setupOn(makeAsset(ARC_ENABLED), ARC_TESTNET.id));
   });
 
   it("refuses to enable another network before Arc is enabled, before any signature", async () => {
-    setUpChain({}, base);
-    const store = records(makeAsset(DEPLOYED));
-    await expect(continueSetup("asset", BASE_SEPOLIA, chains.wagmiConfig, store)).rejects.toThrow(
-      "Finish setting MEME up on Arc Testnet",
-    );
+    const store = records(makeAsset());
+    await expect(run(store, BASE_SEPOLIA)).rejects.toThrow("Finish setting MEME up on Arc Testnet");
     expect(walletFor).not.toHaveBeenCalled();
     expect(arc.sent).toHaveLength(0);
-    expect(base.sent).toHaveLength(0);
     expect(store.saveSent).not.toHaveBeenCalled();
   });
 
-  it("finds another network's landed step in that network's logs, from its own deploy block", async () => {
-    setUpChain({ registered: true }, base);
-    // Base's deploy landed at block 5,000, far from Arc's.
-    base.receipt.blockNumber = BigInt(5_000);
-    base.blockNumber = BigInt(5_200);
-    base.logs.mockReturnValue([registerLog()]);
-    base.nextHash.mockImplementation(() => {
-      throw new Error("stop");
-    });
-    const store = records(makeAsset(BASE_DEPLOYED));
-    await expect(continueSetup("asset", BASE_SEPOLIA, chains.wagmiConfig, store)).rejects.toThrow("stop");
-    expect(base.logs).toHaveBeenCalledWith(
-      expect.objectContaining({ address: CROSS_CHAIN_TOKEN_SERVICE, fromBlock: BigInt(5_000) }),
-    );
-    expect(arc.logs).not.toHaveBeenCalled();
-    expect(store.saveSent).toHaveBeenCalledWith(ASSET_ID, BASE_SEPOLIA.id, 1, REGISTER_HASH);
+  it("saves a remote deploy that landed unsaved from its event on Arc, so Circle's fee is never paid twice", async () => {
+    // Arc's deploy landed at block 100, which bounds the search.
+    arc.logs.mockReturnValue([startedLog(REMOTE_DEPLOY_HASH)]);
+    iris.findMessage.mockRejectedValue(new Error("stop"));
+    const store = records(makeAsset(ARC_ENABLED));
+    await expect(run(store, BASE_SEPOLIA)).rejects.toThrow("stop");
+    expect(arc.sent).toHaveLength(0);
+    expect(iris.quoteDeployment).not.toHaveBeenCalled();
+    expect(arc.logs).toHaveBeenCalledWith(expect.objectContaining({ address: CROSS_CHAIN_TOKEN_SERVICE, fromBlock: BigInt(100) }));
+    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, BASE_SEPOLIA.id, 0, "confirmed", REMOTE_DEPLOY_HASH, null);
+  });
+
+  it("doesn't take a remote deploy to another network for this one's", async () => {
+    arc.logs.mockReturnValue([startedLog(REMOTE_DEPLOY_HASH, 3)]);
+    iris.findMessage.mockRejectedValue(new Error("stop"));
+    const store = records(makeAsset(ARC_ENABLED));
+    await expect(run(store, BASE_SEPOLIA)).rejects.toThrow("stop");
+    expect(onlySent().functionName).toBe("deployRemoteCrossChainToken");
+    expect(store.saveSent).toHaveBeenCalledWith(ASSET_ID, BASE_SEPOLIA.id, 0, SENT_HASH);
+  });
+
+  it("saves Circle's delivery when the wallet's own delivery reverted because Circle's landed first", async () => {
+    const held = `0x${"9d".repeat(32)}` satisfies Hash;
+    base.statusOf.mockImplementation((hash) => (hash === held ? "reverted" : "success"));
+    answerSetupReads(base, { deployed: () => true, delivered: () => true });
+    const store = records(makeAsset({
+      ...BASE_SENT,
+      setups: { ...BASE_SENT.setups, ...setupsOn(BASE_SEPOLIA, [REMOTE_DEPLOY_HASH], { transactionHash: held, state: "pending" }) },
+    }));
+    await run(store, BASE_SEPOLIA);
+    expect(store.saveProgress.mock.calls.map((call) => [call[2], call[3], call[4]])).toEqual([
+      [1, "reverted", held],
+      [1, "pending", FORWARD_HASH],
+      [1, "confirmed", FORWARD_HASH],
+    ]);
+    expect(base.sent).toHaveLength(0);
   });
 
   it("holds each network's sent step apart, so Arc's held step is never taken for Base's", async () => {
-    setUpChain({}, base);
-    base.nextHash.mockReturnValue(RESENT_HASH);
+    arc.nextHash.mockReturnValue(RESENT_HASH);
     const store = records(makeAsset(ARC_ENABLED), { [heldKey(ARC_TESTNET.id, 0)]: DEPLOY_HASH });
     store.saveSent.mockRejectedValueOnce(new Error("offline"));
-    await expect(continueSetup("asset", BASE_SEPOLIA, chains.wagmiConfig, store)).rejects.toThrow("offline");
-    expect(base.sent).toHaveLength(1);
+    await expect(run(store, BASE_SEPOLIA)).rejects.toThrow("offline");
+    expect(arc.sent).toHaveLength(1);
     expect(store.steps[heldKey(BASE_SEPOLIA.id, 0)]).toBe(RESENT_HASH);
     expect(store.steps[heldKey(ARC_TESTNET.id, 0)]).toBe(DEPLOY_HASH);
   });
 });
 
-describe("estimateSetupCost", () => {
-  it("prices the deploy by estimate and the CCTP steps by measured gas, at the max fee", async () => {
-    arc.gas = BigInt(1_500_000);
+describe("estimateLaunchCost", () => {
+  it("prices Arc's deploy by its estimate at the max fee", async () => {
+    arc.gas = BigInt(1_100_000);
     arc.tip = BigInt(20_000_000_000);
-    const cost = await estimateSetupCost(ISSUER, COMMUNITY, ARC_TESTNET, chains.wagmiConfig);
-    // 1.5M to deploy, then 500k register, 60k grant and 70k rate limit.
-    expect(cost).toBe(BigInt(2_130_000) * BigInt(20_000_000_000));
+    await expect(estimateLaunchCost(ISSUER, COMMUNITY, chains.wagmiConfig)).resolves.toBe(BigInt(1_100_000) * BigInt(20_000_000_000));
   });
+});
 
-  it("prices another network from that network's own gas estimate and fees", async () => {
-    arc.gas = BigInt(9_000_000);
-    arc.tip = BigInt(99);
-    base.gas = BigInt(1_000_000);
-    base.tip = BigInt(3_000_000);
-    const cost = await estimateSetupCost(ISSUER, COMMUNITY, BASE_SEPOLIA, chains.wagmiConfig);
-    // Base's measured steps: 500k register, 50k grant, 70k rate limit.
-    expect(cost).toBe(BigInt(1_620_000) * BigInt(3_000_000));
+describe("estimateNetworkCost", () => {
+  it("is Circle's quoted fee plus the remote deploy's gas on Arc, paying nothing on the network", async () => {
+    arc.tip = BigInt(20_000_000_000);
+    base.tip = BigInt(999);
+    await expect(estimateNetworkCost(makeAsset(ARC_ENABLED), BASE_SEPOLIA, chains.wagmiConfig, iris)).resolves.toBe(
+      FEE + DEPLOY_REMOTE_GAS * BigInt(20_000_000_000),
+    );
   });
 });

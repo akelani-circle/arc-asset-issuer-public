@@ -23,7 +23,6 @@
 
 import {
   BaseError,
-  ContractFunctionRevertedError,
   decodeAbiParameters,
   decodeFunctionData,
   encodeAbiParameters,
@@ -32,8 +31,6 @@ import {
   size,
   slice,
   toHex,
-  TransactionReceiptNotFoundError,
-  WaitForTransactionReceiptTimeoutError,
   zeroHash,
   type Address,
   type Hash,
@@ -47,27 +44,34 @@ import { isChainEnabled, type SavedAsset } from "@/lib/assets";
 import { findChain, type Chain } from "@/lib/chains";
 import { formatAssetAmount, formatTokenAmount } from "@/lib/format";
 import type { HeldBurn } from "@/lib/unsaved-transfers";
-import {
-  crossChainTokenServiceAbi,
-  CROSS_CHAIN_TRANSFER_TOPIC,
-  MESSAGE_RECEIVED_TOPIC,
-  messageTransmitterAbi,
-  tokenManagerAbi,
-} from "./abis";
-import { communityTokenAbi } from "./artifacts";
+import { crossChainTokenAbi, crossChainTokenServiceAbi, CROSS_CHAIN_TRANSFER_TOPIC, tokenManagerAbi } from "./abis";
 import { blockAtOrBefore, findInWindows } from "./blocks";
-import { CROSS_CHAIN_TOKEN_SERVICE, MESSAGE_TRANSMITTER, STANDARD_FINALITY } from "./config";
+import { CROSS_CHAIN_TOKEN_SERVICE, STANDARD_FINALITY } from "./config";
+import {
+  CLOCK_SKEW_SECONDS,
+  confirmedForward,
+  DeliveryRefusedError,
+  findDelivery,
+  findReceipt,
+  followSent,
+  FORWARD_TIMEOUT_MS,
+  isForwarding,
+  isNonceUsed,
+  POLL_INTERVAL_MS,
+  RECEIPT_TIMEOUT_MS,
+  sendDelivery,
+  sleep,
+  waitForAttestation,
+  type AttestedMessage,
+  type DeliveryIris,
+} from "./delivery";
 import { packAddress } from "./encoding";
 import { measuredGas } from "./gas";
-import type { createIris, FoundMessage, Quote } from "./iris";
+import type { createIris, Quote } from "./iris";
 import { isRoute, type Route } from "./routes";
 import { isRevert, readRateLimit } from "./service";
 import { tokenManagerOn, tokenOn } from "./setup";
-import { publicFor, ReplacedError, waitForSent, walletFor } from "./wallet";
-
-// The row's time comes from Supabase's clock and blocks carry the chain's, so the search for a
-// landed burn starts this much earlier, in case the two disagree.
-const CLOCK_SKEW_SECONDS = BigInt(600);
+import { checkNothingPending, publicFor, ReplacedError, waitForSent, walletFor } from "./wallet";
 
 const MILLISECONDS_PER_SECOND = 1000;
 
@@ -214,13 +218,13 @@ export async function checkTransfer(
 
   const token = tokenOn(asset, source);
   const [balance, sourceLimits, destinationLimits, allowance] = await Promise.all([
-    sourceClient.readContract({ address: token, abi: communityTokenAbi, functionName: "balanceOf", args: [order.sender] }),
+    sourceClient.readContract({ address: token, abi: crossChainTokenAbi, functionName: "balanceOf", args: [order.sender] }),
     readLimits(sourceClient, tokenManager),
     readLimits(destinationClient, destinationTokenManager),
     // The TokenManager pulls the tokens before it burns them.
     sourceClient.readContract({
       address: token,
-      abi: communityTokenAbi,
+      abi: crossChainTokenAbi,
       functionName: "allowance",
       args: [order.sender, tokenManager],
     }),
@@ -486,20 +490,6 @@ export class BurnNotHeldError extends Error {
   }
 }
 
-// A burn still waiting in the mempool isn't in the logs yet, so a search now could miss it.
-async function checkNothingPending(wagmiConfig: Config, source: Chain, sender: Address) {
-  const client = publicFor(wagmiConfig, source);
-  const [landed, pending] = await Promise.all([
-    client.getTransactionCount({ address: sender, blockTag: "latest" }),
-    client.getTransactionCount({ address: sender, blockTag: "pending" }),
-  ]);
-  if (pending > landed) {
-    throw new Error(
-      `A transaction from your wallet is still pending on ${source.name}, and it may be this transfer. Wait for it to land, then try again.`,
-    );
-  }
-}
-
 // A burn sent for a row that wasn't saved as submitted: held here, or landed onchain. With none,
 // the blocks searched, so a later search can resume after them.
 type UnsavedBurnSearch = { burn: HeldBurn; searched?: never } | { burn: null; searched: SearchedBlocks };
@@ -514,7 +504,7 @@ async function findUnsavedBurn(
   const held = records.unsaved.read();
   if (held) return { burn: held };
   // Sending while one is pending could burn twice.
-  await checkNothingPending(wagmiConfig, findChain(saved.sourceChainId), saved.sender);
+  await checkNothingPending(wagmiConfig, findChain(saved.sourceChainId), saved.sender, "this transfer");
   // Taking a later transfer's unsaved burn costs no tokens; missing this one would burn twice.
   const search = await searchLandedBurn(
     saved,
@@ -533,7 +523,7 @@ async function approve(checked: CheckedTransfer, order: TransferOrder, wagmiConf
   const { request } = await client.simulateContract({
     account: wallet.account,
     address: checked.token,
-    abi: communityTokenAbi,
+    abi: crossChainTokenAbi,
     functionName: "approve",
     // Exactly the amount, so the TokenManager can never pull more than this transfer.
     args: [checked.tokenManager, order.amount],
@@ -644,37 +634,6 @@ export async function sendTransfer(
   return saveBurn({ transactionHash, source: "wallet" }, records);
 }
 
-// Iris checks every 5 seconds while it attests, slowing down to every 30 while it stays pending.
-const POLL_INTERVAL_MS = 5_000;
-const POLL_BACKOFF = 1.5;
-const MAX_POLL_INTERVAL_MS = 30_000;
-// Circle's forwarder minted in about 16 seconds in the first testnet runs. After this, the sender delivers it.
-const FORWARD_TIMEOUT_MS = 10 * 60 * 1000;
-// viem's own default. A sent transaction no node knows by then was dropped, or replaced before a reload.
-const RECEIPT_TIMEOUT_MS = 180_000;
-// Iris's forward states. Circle's GET /v2/messages reference documents PENDING ("still pending")
-// and COMPLETE ("the mint is observed on the destination chain"), and no list. Only COMPLETE is
-// trusted without a receipt. CONFIRMED isn't documented for Iris, SENT is Circle's "in the
-// mempool", and PENDING and any other state may not have minted, so they keep the receipt check.
-// FAILED means Circle gave up. Seen in the testnet runs: SENT, CONFIRMED and
-// COMPLETE, all on delivered transfers.
-const FORWARD_COMPLETE = "COMPLETE";
-const FORWARD_FAILED = "FAILED";
-
-// Whether Iris says Circle's forward transaction has minted on the destination.
-export function isForwardDelivered(forwardState: string | null) {
-  return forwardState === FORWARD_COMPLETE;
-}
-
-type AttestedMessage = Extract<FoundMessage, { state: "attested" }>;
-
-// Circle delivers it, unless the route can't forward or Circle gave up. Otherwise the sender does.
-export function isForwarding(message: Pick<AttestedMessage, "forwarded" | "forwardState">) {
-  return message.forwarded && message.forwardState !== FORWARD_FAILED;
-}
-
-export type DeliveryIris = Pick<ReturnType<typeof createIris>, "findMessage">;
-
 export type DeliveryProgress = { state: TransferState; destinationTransactionHash?: Hash };
 
 // One transfer's progress after its burn, and its held delivery, written by advanceTransfer.
@@ -686,98 +645,6 @@ export type DeliveryRecords = {
 };
 
 export type AdvanceOptions = { forwardTimeoutMs?: number; pollIntervalMs?: number; receiptTimeoutMs?: number };
-
-function sleep(milliseconds: number) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-// What became of a sent transaction: its receipt, replaced in the wallet (seen onchain at its
-// nonce), or unknown to the node by the timeout. Any other failure throws.
-type Followed = { outcome: "landed"; receipt: TransactionReceipt } | { outcome: "replaced" } | { outcome: "unknown" };
-
-async function followSent(client: PublicClient, hash: Hash, timeout: number): Promise<Followed> {
-  try {
-    return { outcome: "landed", receipt: await waitForSent(client, hash, timeout) };
-  } catch (error) {
-    if (error instanceof ReplacedError) return { outcome: "replaced" };
-    if (error instanceof WaitForTransactionReceiptTimeoutError) return { outcome: "unknown" };
-    throw error;
-  }
-}
-
-// A transaction's receipt if it landed, else null. Read once, without waiting; a failed read throws.
-async function findReceipt(client: PublicClient, hash: Hash) {
-  try {
-    return await client.getTransactionReceipt({ hash });
-  } catch (error) {
-    if (error instanceof TransactionReceiptNotFoundError) return null;
-    throw error;
-  }
-}
-
-// Polls until Iris has attested the burn. Pending, including Iris being busy, is never a failure;
-// anything Iris throws stops the run with the transfer left where it was.
-async function waitForAttestation(iris: DeliveryIris, route: Route, burnHash: Hash, pollIntervalMs: number) {
-  let interval = pollIntervalMs;
-  for (;;) {
-    const found = await iris.findMessage(route, burnHash);
-    if (found.state === "attested") return found;
-    await sleep(interval);
-    interval = Math.min(interval * POLL_BACKOFF, Math.max(MAX_POLL_INTERVAL_MS, pollIntervalMs));
-  }
-}
-
-function isNonceUsed(client: PublicClient, nonce: Hex) {
-  return client
-    .readContract({ address: MESSAGE_TRANSMITTER, abi: messageTransmitterAbi, functionName: "usedNonces", args: [nonce] })
-    .then((used) => used !== BigInt(0));
-}
-
-// The destination transaction that delivered the message, found from MessageTransmitterV2's event
-// by its nonce, which only that one delivery can carry. Null when it isn't found. A read that fails throws.
-async function findDelivery(transfer: TransferActivity, nonce: Hex, wagmiConfig: Config, burn: TransactionReceipt) {
-  const source = findChain(transfer.sourceChainId);
-  const destination = findChain(transfer.destinationChainId);
-  const client = publicFor(wagmiConfig, destination);
-  // Delivered after the burn, so the search starts at the burn's time, less the skew margin.
-  const burnBlock = await publicFor(wagmiConfig, source).getBlock({ blockNumber: burn.blockNumber });
-  const latest = await client.getBlockNumber({ cacheTime: 0 });
-  const fromBlock = await blockAtOrBefore(burnBlock.timestamp - CLOCK_SKEW_SECONDS, latest, async (blockNumber) => {
-    return (await client.getBlock({ blockNumber })).timestamp;
-  });
-  return findInWindows(client, destination, fromBlock, async (from, to) => {
-    const logs = await client.request({
-      method: "eth_getLogs",
-      params: [
-        {
-          address: MESSAGE_TRANSMITTER,
-          topics: [MESSAGE_RECEIVED_TOPIC, null, nonce],
-          fromBlock: toHex(from),
-          toBlock: toHex(to),
-        },
-      ],
-    });
-    // Not trusting the RPC to have applied the filter: the contract, event and nonce are checked too.
-    return logs
-      .filter(
-        (log) =>
-          !log.removed &&
-          isAddressEqual(log.address, MESSAGE_TRANSMITTER) &&
-          log.topics[0]?.toLowerCase() === MESSAGE_RECEIVED_TOPIC.toLowerCase() &&
-          log.topics[2]?.toLowerCase() === nonce.toLowerCase(),
-      )
-      .map((log) => log.transactionHash);
-  });
-}
-
-// What a revert says: the require message, the custom error's name, or viem's summary.
-function revertReason(error: BaseError) {
-  const reverted = error.walk((cause) => cause instanceof ContractFunctionRevertedError);
-  if (reverted instanceof ContractFunctionRevertedError) {
-    return reverted.reason ?? reverted.data?.errorName ?? reverted.signature ?? reverted.shortMessage;
-  }
-  return error.shortMessage;
-}
 
 // The burn's simulation or gas estimate found the TokenManager's allowance short. The checks read
 // it as enough, or the approve just landed, so the node answering is behind: in a testnet round
@@ -836,7 +703,7 @@ export async function advanceTransfer(
     if (followed.outcome === "replaced") return null;
     // No node knows the saved hash, as when the wallet sped it up or cancelled it before a reload.
     // The saved hash can't change in the database, so a sped-up burn is found again on every run.
-    await checkNothingPending(wagmiConfig, source, transfer.sender);
+    await checkNothingPending(wagmiConfig, source, transfer.sender, "this transfer");
     const landed = await findLandedBurn(transfer, asset, wagmiConfig, await records.fetchSenderTransfers());
     if (!landed) {
       throw new Error(
@@ -856,18 +723,10 @@ export async function advanceTransfer(
   }
   if (state === "source-submitted") await save({ state: "awaiting-attestation" });
 
-  let message = await waitForAttestation(iris, { source, destination }, burn.transactionHash, pollIntervalMs);
+  const route = { source, destination };
+  let message = await waitForAttestation(iris, route, burn.transactionHash, pollIntervalMs);
   // Retrying a failed delivery goes back to delivering, the one step back the database allows.
   if (state === "awaiting-attestation" || state === "delivery-failed") await save({ state: "delivering" });
-
-  // Circle's forward transaction, when it's known to have delivered: Iris says it minted, or its receipt does.
-  async function confirmedForward(attested: AttestedMessage) {
-    const { forwardHash, forwardState } = attested;
-    if (!forwardHash) return null;
-    if (isForwardDelivered(forwardState)) return forwardHash;
-    const receipt = await findReceipt(destinationClient, forwardHash);
-    return receipt?.status === "success" ? forwardHash : null;
-  }
 
   const attestedAt = Date.now();
   for (;;) {
@@ -877,7 +736,9 @@ export async function advanceTransfer(
       // Read once: a held hash the node doesn't know didn't mint, and waiting on it would never end.
       const heldReceipt = held ? await findReceipt(destinationClient, held) : null;
       if (heldReceipt?.status === "success") return complete(heldReceipt.transactionHash);
-      const delivery = (await confirmedForward(message)) ?? (await findDelivery(transfer, message.nonce, wagmiConfig, burn));
+      const delivery =
+        (await confirmedForward(destinationClient, message)) ??
+        (await findDelivery(route, message.nonce, burn.blockNumber, wagmiConfig));
       if (!delivery) {
         throw new Error(
           `The transfer was delivered on ${destination.name}, but its transaction isn't found yet. Try again in a moment.`,
@@ -906,46 +767,25 @@ export async function advanceTransfer(
     const waitForCircle = isForwarding(message) && !retrying;
     if (waitForCircle && Date.now() - attestedAt < forwardTimeoutMs) {
       await sleep(pollIntervalMs);
-      message = await waitForAttestation(iris, { source, destination }, burn.transactionHash, pollIntervalMs);
+      message = await waitForAttestation(iris, route, burn.transactionHash, pollIntervalMs);
       continue;
     }
     // Held once sent, so the next pass waits for it and never sends a second.
     await deliver(message);
   }
 
-  // One receiveMessage from the connected wallet. Anyone may deliver it: the burn left the caller open.
+  // One receiveMessage from the connected wallet. A refused one fails the delivery, for a retry.
   async function deliver(attested: AttestedMessage) {
-    const wallet = await walletFor(wagmiConfig, destination);
-    const call = {
-      account: wallet.account,
-      address: MESSAGE_TRANSMITTER,
-      abi: messageTransmitterAbi,
-      functionName: "receiveMessage",
-      args: [attested.message, attested.attestation],
-    } as const;
-    let request;
+    let sent;
     try {
-      ({ request } = await destinationClient.simulateContract(call));
+      sent = await sendDelivery(route, attested, wagmiConfig);
     } catch (error) {
-      if (!isRevert(error)) throw error;
-      // Circle may have delivered it since the last check. The next pass then completes it.
-      if (await isNonceUsed(destinationClient, attested.nonce)) return;
-      return failDelivery(`${destination.name} rejected the delivery: ${revertReason(error)}`, error);
+      if (error instanceof DeliveryRefusedError) return failDelivery(error.message, error.cause);
+      throw error;
     }
-    const [gas, fees, balance] = await Promise.all([
-      destinationClient.estimateContractGas(call),
-      destinationClient.estimateFeesPerGas(),
-      destinationClient.getBalance({ address: wallet.account.address }),
-    ]);
-    const needed = gas * fees.maxFeePerGas;
-    if (balance < needed) {
-      return failDelivery(
-        `Delivering needs ${formatTokenAmount(needed, destination.gasDecimals)} ${destination.gasSymbol} on ${destination.name} for gas, ` +
-          `and your wallet holds ${formatTokenAmount(balance, destination.gasDecimals)}. ` +
-          `Get ${destination.gasSymbol} at ${destination.faucetUrl}, then retry.`,
-      );
-    }
+    // Delivered since the last check. The next pass then completes it.
+    if (!sent) return;
     // Held before anything can fail, so a retry waits for this one instead of sending another.
-    records.unsaved.write(await wallet.writeContract(request));
+    records.unsaved.write(sent);
   }
 }

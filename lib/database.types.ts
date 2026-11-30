@@ -20,7 +20,7 @@
 export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[]
 
 export type Database = {
-
+  
   "graphql_public": {
           Tables: {
             [_ in never]: never
@@ -53,7 +53,7 @@ export type Database = {
                     "category"?: Database["public"]['Enums']["rwa_category"] | null,"created_at"?: string,"cross_chain_id"?: string,"decimals"?: number,"description"?: string,"document_url"?: string | null,"id"?: string,"issuer"?: string,"issuer_name"?: string | null,"name"?: string,"salt"?: string,"symbol"?: string,"type"?: Database["public"]['Enums']["asset_type"],"underlying_description"?: string | null
                   }
                   Relationships: [
-
+                    
                   ]
                 },"issuer_mints": {
                   Row: {
@@ -253,7 +253,7 @@ export type CompositeTypes<
 export const Constants = {
   "graphql_public": {
           Enums: {
-
+            
           }
         },"public": {
           Enums: {

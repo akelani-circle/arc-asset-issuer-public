@@ -38,7 +38,7 @@ import {
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
-import { balanceOf, findDeployment, hasHoldings, totalSupply, type Asset, type ListedAsset } from "@/lib/assets";
+import { balanceOf, findDeployment, hasHoldings, supplyOnNetworks, type Asset, type ListedAsset } from "@/lib/assets";
 import { ARC_TESTNET, addressUrl, transactionUrl } from "@/lib/chains";
 import {
   formatAssetAmount,
@@ -358,7 +358,7 @@ function MintedHoldings({ asset, recipient }: { asset: Asset; recipient: Address
       <DetailRow label={`Recipient's balance on ${ARC_TESTNET.name}`}>
         {formatAssetAmount(balanceOf(arc, recipient), asset)}
       </DetailRow>
-      <DetailRow label="Total supply">{formatAssetAmount(totalSupply(asset), asset)}</DetailRow>
+      <DetailRow label="Supply on all networks">{formatAssetAmount(supplyOnNetworks(asset), asset)}</DetailRow>
     </>
   );
 }

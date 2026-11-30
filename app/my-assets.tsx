@@ -38,7 +38,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { hasHoldings, totalSupply, type ListedAsset } from "@/lib/assets";
+import { hasHoldings, supplyOnNetworks, type ListedAsset } from "@/lib/assets";
 import { describeError, formatAssetAmount } from "@/lib/format";
 import { AssetAvatar } from "./asset-avatar";
 import { AssetBadges } from "./asset-badges";
@@ -123,7 +123,7 @@ function AssetGrid({ assets, onCreate }: AssetGridProps) {
               <AssetBadges asset={asset} />
               {hasHoldings(asset) ? (
                 <p className="text-muted-foreground">
-                  Supply {formatAssetAmount(totalSupply(asset), asset)}
+                  Supply {formatAssetAmount(supplyOnNetworks(asset), asset)}
                 </p>
               ) : (
                 // Only this asset: the rest of the list still loads.

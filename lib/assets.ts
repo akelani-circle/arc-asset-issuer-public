@@ -64,20 +64,21 @@ export type AssetConfig =
   | (TokenDetails & { type: "community" })
   | (TokenDetails & { type: "real-world"; realWorld: RealWorldDetails });
 
-export type SetupStepKind = "deploy" | "register" | "grant-bridge" | "rate-limit";
+// Arc's one step deploys the token there. Another network's token is deployed from Arc: the
+// issuer sends it, then Circle delivers it, or the issuer does when Circle can't.
+export type SetupStepKind = "deploy" | "deploy-remote" | "deliver";
 
-export type SetupStep = { chain: Chain; kind: SetupStepKind; label: string };
+// `chain` is the one being set up, `network` the one the step's transaction lands on.
+export type SetupStep = { chain: Chain; network: Chain; kind: SetupStepKind; label: string };
 
-const STEPS_PER_CHAIN: { kind: SetupStepKind; label: string }[] = [
-  { kind: "deploy", label: "Deploy token" },
-  { kind: "register", label: "Register with CCTP" },
-  { kind: "grant-bridge", label: "Give CCTP mint and burn rights" },
-  { kind: "rate-limit", label: "Set transfer rate limits" },
-];
-
-// The transactions that set the token up on one chain, in order. The database checks the same count.
+// The transactions that set the token up on one chain, in order. The database's
+// private.setup_step_count checks the same count.
 export function setupStepsOn(chain: Chain): SetupStep[] {
-  return STEPS_PER_CHAIN.map((step) => ({ chain, ...step }));
+  if (chain.id === ARC_TESTNET.id) return [{ chain, network: chain, kind: "deploy", label: "Deploy the token" }];
+  return [
+    { chain, network: ARC_TESTNET, kind: "deploy-remote", label: "Send the deployment" },
+    { chain, network: chain, kind: "deliver", label: "Deploy the token" },
+  ];
 }
 
 export type DeployedToken = {
@@ -113,9 +114,9 @@ type AssetBase = AssetConfig & {
   issuer: Address;
   imageUrl: string;
   createdAt: Date;
-  // The CCTP token ID. Same registration caller and salt, so the same value on every chain.
+  // The CCTP token ID. Same deployer and salt, so the same value on every chain.
   crossChainId: Hex;
-  // Registered with the cross-chain ID on every chain, so a resumed setup needs it back.
+  // Deployed with on Arc and sent with every remote deploy, so a resumed setup needs it back.
   salt: Hex;
   // Only the chains with a saved step. Arc is set up first, since new supply starts there.
   setups: Partial<Record<ChainId, ChainSetup>>;
@@ -126,9 +127,8 @@ export type SavedAsset = AssetBase & { deployments: DeployedToken[] };
 
 export type Asset = AssetBase & {
   deployments: Deployment[];
-  // Burned on one chain and not yet minted on the other.
-  inTransit: bigint;
-  // The part of that the app's own saved transfers account for.
+  // Burned on one chain and not yet minted on the other, by the app's own saved transfers. A
+  // transfer made outside the app isn't counted.
   inTransitKnown: bigint;
 };
 
@@ -144,7 +144,7 @@ export function hasHoldings(asset: ListedAsset): asset is Asset {
 
 // Every step done on the chain, so tokens can move there.
 export function isChainEnabled(asset: Pick<AssetBase, "setups">, chainId: ChainId) {
-  return setupOn(asset, chainId).transactions.length === STEPS_PER_CHAIN.length;
+  return setupOn(asset, chainId).transactions.length === setupStepsOn(findChain(chainId)).length;
 }
 
 export function enabledChains(asset: Pick<AssetBase, "setups">): ChainId[] {
@@ -163,13 +163,10 @@ export function findDeployment<Token extends DeployedToken>(
   return asset.deployments.find((deployment) => deployment.chainId === chainId);
 }
 
+// The supply read from every network. Saved transfers in transit aren't added: any signed-in wallet
+// can save one, and one Circle already minted stays saved as in flight until its sender returns.
 export function supplyOnNetworks(asset: Pick<Asset, "deployments">) {
   return asset.deployments.reduce((total, deployment) => total + deployment.supply, BigInt(0));
-}
-
-// What Arc issued: everything on the networks plus what's in transit between them.
-export function totalSupply(asset: Asset) {
-  return supplyOnNetworks(asset) + asset.inTransit;
 }
 
 // Throws for a holder whose balance wasn't read, so a missed read never shows as zero.

@@ -31,7 +31,7 @@ import {
   type MintState,
   type TransferActivity,
 } from "@/lib/activity";
-import { setupOn, type AssetConfig, type SavedAsset, type SentSetupStep, type SetupStepState } from "@/lib/assets";
+import { setupOn, setupStepsOn, type AssetConfig, type SavedAsset, type SentSetupStep, type SetupStepState } from "@/lib/assets";
 import {
   ARC_TESTNET,
   CHAINS,
@@ -44,6 +44,7 @@ import {
 import type { HeldBurn } from "@/lib/unsaved-transfers";
 import { newSalt } from "./encoding";
 import { IN_FLIGHT_STATES } from "./holdings";
+import { createIris } from "./iris";
 import type { MintRecords } from "./mint";
 import { computeCrossChainId, continueSetup } from "./setup";
 import { parseTestnetDestinations } from "./testnet-destinations";
@@ -66,6 +67,7 @@ export const wagmiConfig = createConfig({
 });
 export const publicClient = publicFor(wagmiConfig, ARC_TESTNET);
 export const sepoliaClient = publicFor(wagmiConfig, ETHEREUM_SEPOLIA);
+export const iris = createIris();
 // The wallet signs on whichever chain it's asked for, as the browser wallet does once switched.
 vi.mocked(walletFor).mockImplementation(async (_config, chain) =>
   createWalletClient({ account, chain: chain.network, transport: transportFor(chain) }),
@@ -96,12 +98,16 @@ function withStep(asset: SavedAsset, chainId: ChainId, confirmed: Hash | null, s
   return { ...asset.setups, [chainId]: { transactions: confirmed ? [...transactions, confirmed] : transactions, sent } };
 }
 
+// One chain's setup step.
+export type StepOn = { chainId: ChainId; step: number };
+
 // Stands in for Supabase and localStorage: keeps the asset and its saved steps in memory.
 // `loseStep` drops every record of one sent step, as if the page closed after the transaction
 // landed and localStorage was lost, so the step can only be found onchain.
-export function memoryRecords(initial: SavedAsset, loseStep?: number) {
+export function memoryRecords(initial: SavedAsset, loseStep?: StepOn) {
   let asset = initial;
   let lost = false;
+  const isLost = (chainId: ChainId, step: number) => loseStep?.chainId === chainId && loseStep.step === step;
   // Stands in for localStorage. The lost step's page closed, so it holds nothing for it.
   const unsaved: Partial<Record<string, Hash>> = {};
   const heldKey = (chainId: ChainId, step: number) => `${chainId}:${step}`;
@@ -110,15 +116,17 @@ export function memoryRecords(initial: SavedAsset, loseStep?: number) {
     fetchAsset: async () => asset,
     findUnsaved: (_id: string, chainId: ChainId, step: number) => unsaved[heldKey(chainId, step)] ?? null,
     rememberUnsaved: (_id: string, chainId: ChainId, step: number, transactionHash: Hash) => {
-      if (step !== loseStep) unsaved[heldKey(chainId, step)] = transactionHash;
+      if (!isLost(chainId, step)) unsaved[heldKey(chainId, step)] = transactionHash;
     },
     forgetUnsaved: (_id: string, chainId: ChainId, step: number) => {
       delete unsaved[heldKey(chainId, step)];
     },
     saveSent: async (_id: string, chainId: ChainId, step: number, transactionHash: Hash) => {
-      if (step === loseStep && !lost) {
+      if (isLost(chainId, step) && !lost) {
         lost = true;
-        await publicFor(wagmiConfig, findChain(chainId)).waitForTransactionReceipt({ hash: transactionHash });
+        // Where the step lands: a remote deploy is sent on Arc.
+        const { network } = setupStepsOn(findChain(chainId))[step];
+        await publicFor(wagmiConfig, network).waitForTransactionReceipt({ hash: transactionHash });
         throw new Error("page closed");
       }
       asset = { ...asset, setups: withStep(asset, chainId, null, { transactionHash, state: "pending" }) };
@@ -148,7 +156,7 @@ export function memoryRecords(initial: SavedAsset, loseStep?: number) {
 export async function launchOn(config: AssetConfig, destinations: Chain[] = []) {
   const salt = newSalt();
   const records = memoryRecords(newAsset(config, salt, await computeCrossChainId(publicClient, account.address, salt)));
-  for (const chain of [ARC_TESTNET, ...destinations]) await continueSetup("asset", chain, wagmiConfig, records);
+  for (const chain of [ARC_TESTNET, ...destinations]) await continueSetup("asset", chain, wagmiConfig, records, iris);
   return records;
 }
 

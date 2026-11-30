@@ -317,7 +317,7 @@ async function toRecord(
     console.error(result.holdingsError);
     return { asset: { ...saved, holdingsError: result.holdingsError }, setups, mints, transfers };
   }
-  return { asset: { ...saved, ...result.read, inTransitKnown: inFlightOf(row.id) }, setups, mints, transfers };
+  return { asset: { ...saved, deployments: result.read, inTransitKnown: inFlightOf(row.id) }, setups, mints, transfers };
 }
 
 // One sum read for every asset, alongside the chain reads. A failed sum fails the list; a failed

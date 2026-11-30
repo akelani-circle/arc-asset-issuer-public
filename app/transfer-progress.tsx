@@ -300,7 +300,7 @@ function TransferBalances({ asset, transfer }: { asset: Asset; transfer: Transfe
       <DetailRow label={`Recipient's balance on ${destination.name}`}>
         {formatAssetAmount(balanceOn(asset, destination.id, transfer.recipient), asset)}
       </DetailRow>
-      <DetailRow label="In transit">{formatAssetAmount(asset.inTransit, asset)}</DetailRow>
+      <DetailRow label="In transit">{formatAssetAmount(asset.inTransitKnown, asset)}</DetailRow>
     </>
   );
 }

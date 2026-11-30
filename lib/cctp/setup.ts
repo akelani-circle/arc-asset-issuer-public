@@ -16,20 +16,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Sets a token up as a custom BURN_MINT CCTP token, one signed transaction per step in
-// setupStepsOn(chain). A step is held in the browser the moment it's sent, then saved as pending, and
-// a step that landed with no record is found onchain, so no step is sent twice.
+// Deploys a token with CCTP's native token deployment, one step per setupStepsOn(chain). Arc's
+// token comes from deployCrossChainToken. Every other network's comes from Arc: the issuer sends
+// deployRemoteCrossChainToken, paid in Arc's USDC, and Circle delivers it. A step is held in the
+// browser the moment it's sent, then saved as pending, and a step that landed with no record is
+// found onchain, so no step is sent, or paid for, twice.
 
-import {
-  encodeDeployData,
-  getAbiItem,
-  isAddressEqual,
-  toHex,
-  type Address,
-  type Hash,
-  type Hex,
-  type PublicClient,
-} from "viem";
+import { getAbiItem, isAddressEqual, type Address, type Hash, type Hex, type PublicClient } from "viem";
 import type { Config } from "wagmi";
 import {
   findDeployment,
@@ -42,24 +35,33 @@ import {
   type SetupStepState,
 } from "@/lib/assets";
 import { ARC_TESTNET, type Chain, type ChainId } from "@/lib/chains";
-import { crossChainTokenServiceAbi, CUSTOM_TOKEN_REGISTERED_TOPIC, tokenManagerAbi } from "./abis";
+import { formatTokenAmount } from "@/lib/format";
+import { crossChainTokenServiceAbi } from "./abis";
+import { blockAtOrBefore, findInWindows } from "./blocks";
 import {
-  communityTokenAbi,
-  communityTokenBytecode,
-  rwaTokenAbi,
-  rwaTokenBytecode,
-} from "./artifacts";
-import {
-  BURN_MINT,
   CROSS_CHAIN_TOKEN_SERVICE,
   DEFAULT_RATE_LIMIT_WHOLE_TOKENS,
+  NATIVE_CROSSCHAIN_TOKEN,
   NO_TRANSFER_CAP,
 } from "./config";
-import { findInWindows } from "./blocks";
-import { measuredGas } from "./gas";
-import { packAddress } from "./encoding";
-import { findTokenManager, readBridge, readRateLimit, readRegisteredToken } from "./service";
-import { publicFor, ReplacedError, waitForSent, walletFor } from "./wallet";
+import {
+  CLOCK_SKEW_SECONDS,
+  confirmedForward,
+  findDelivery,
+  FORWARD_TIMEOUT_MS,
+  isForwarding,
+  isNonceUsed,
+  POLL_INTERVAL_MS,
+  sendDelivery,
+  sleep,
+  waitForAttestation,
+  type AttestedMessage,
+} from "./delivery";
+import { newSalt, packAddress } from "./encoding";
+import { DEPLOY_REMOTE_GAS } from "./gas";
+import type { createIris } from "./iris";
+import { findTokenManager, readRegisteredToken } from "./service";
+import { checkNothingPending, publicFor, ReplacedError, waitForSent, walletFor } from "./wallet";
 
 export type SetupRecords = {
   fetchAsset: (assetId: string) => Promise<SavedAsset | null>;
@@ -78,6 +80,11 @@ export type SetupRecords = {
   forgetUnsaved: (assetId: string, chainId: ChainId, step: number) => void;
 };
 
+// A remote deploy is quoted by Iris, and its delivery tracked there.
+export type SetupIris = Pick<ReturnType<typeof createIris>, "quoteDeployment" | "findMessage">;
+
+export type SetupOptions = { forwardTimeoutMs?: number; pollIntervalMs?: number };
+
 // The CCTP token ID. The same issuer and salt give the same ID on every chain.
 export async function computeCrossChainId(client: PublicClient, issuer: Address, salt: Hex) {
   const deploySalt = await client.readContract({
@@ -94,16 +101,35 @@ export async function computeCrossChainId(client: PublicClient, issuer: Address,
   });
 }
 
-// The deploy transaction's data. Every chain's token names Arc as home, so new supply is
-// only ever issued there.
-export function deployData(config: AssetConfig, issuer: Address): Hex {
-  const details = [config.name, config.symbol, config.decimals, issuer, BigInt(ARC_TESTNET.network.id)] as const;
-  if (config.type === "community") {
-    return encodeDeployData({ abi: communityTokenAbi, bytecode: communityTokenBytecode, args: details });
-  }
-  const { issuerName, category, underlyingDescription, documentUrl } = config.realWorld;
-  const info = { issuerName, category, underlyingDescription, documentUrl: documentUrl ?? "" };
-  return encodeDeployData({ abi: rwaTokenAbi, bytecode: rwaTokenBytecode, args: [...details, info] });
+// Who runs the token on the chain, and its transfer limits. The issuer owns and operates every
+// TokenManager, so it can change the limits. On Arc the issuer also owns the token and is its
+// minter. Elsewhere the token has no owner and no minter but its TokenManager, and an ownerless
+// token can never be given an owner, so new supply only ever comes from Arc.
+export function deploymentParams(asset: Pick<SavedAsset, "issuer" | "decimals">, chain: Chain) {
+  const issuer = packAddress(asset.issuer);
+  const home = chain.id === ARC_TESTNET.id;
+  const nobody: Hex = "0x";
+  return {
+    tokenManagerType: NATIVE_CROSSCHAIN_TOKEN,
+    tokenManagerOwner: issuer,
+    tokenManagerOperator: issuer,
+    tokenOwner: home ? issuer : nobody,
+    tokenMinter: home ? issuer : nobody,
+    tokenManagerSettings: {
+      rateLimit: DEFAULT_RATE_LIMIT_WHOLE_TOKENS * BigInt(10) ** BigInt(asset.decimals),
+      maxTransferAmount: NO_TRANSFER_CAP,
+    },
+  };
+}
+
+// The deploy on Arc. It costs only gas: there's no message to pay Circle for.
+function deployCall(asset: Pick<SavedAsset, "issuer" | "salt"> & AssetConfig) {
+  return {
+    address: CROSS_CHAIN_TOKEN_SERVICE,
+    abi: crossChainTokenServiceAbi,
+    functionName: "deployCrossChainToken",
+    args: [asset.salt, asset.name, asset.symbol, asset.decimals, deploymentParams(asset, ARC_TESTNET)],
+  } as const;
 }
 
 export function tokenOn(asset: SavedAsset, chain: Chain) {
@@ -112,10 +138,10 @@ export function tokenOn(asset: SavedAsset, chain: Chain) {
   return deployment.tokenAddress;
 }
 
-// Checks the cross-chain ID is registered to this token, so CCTP never gets rights for another one.
+// Checks the cross-chain ID resolves to this token, so CCTP never moves another one.
 export async function tokenManagerOn(client: PublicClient, asset: SavedAsset, chain: Chain) {
   const tokenManager = await findTokenManager(client, asset.crossChainId);
-  if (!tokenManager) throw new Error(`${asset.symbol} isn't registered with CCTP on ${chain.name} yet`);
+  if (!tokenManager) throw new Error(`${asset.symbol} isn't deployed with CCTP on ${chain.name} yet`);
   const registered = await readRegisteredToken(client, asset.crossChainId);
   if (!isAddressEqual(registered, tokenOn(asset, chain))) {
     throw new Error(`${asset.symbol}'s cross-chain ID is registered to another token on ${chain.name}: ${registered}`);
@@ -123,140 +149,240 @@ export async function tokenManagerOn(client: PublicClient, asset: SavedAsset, ch
   return tokenManager;
 }
 
-// Tokens only move through Arc, and only Arc issues new supply, so every other network waits
-// for Arc to be set up.
+// Tokens only move through Arc, and every other network's token is deployed from there, so
+// every other network waits for Arc to be set up.
 function checkCanSetUp(asset: SavedAsset, chain: Chain) {
   if (chain.id !== ARC_TESTNET.id && !isChainEnabled(asset, ARC_TESTNET.id)) {
     throw new Error(`Finish setting ${asset.symbol} up on ${ARC_TESTNET.name} before enabling ${chain.name}`);
   }
 }
 
-// Signs and sends one step, and returns its hash without waiting for it to land.
+// The cross-chain ID comes from the issuer's address, and the token's roles go to the issuer.
+// Another account would deploy a different token.
+async function issuerWallet(asset: SavedAsset, network: Chain, wagmiConfig: Config) {
+  const wallet = await walletFor(wagmiConfig, network);
+  if (!isAddressEqual(wallet.account.address, asset.issuer)) {
+    throw new Error(`Switch your wallet to the issuer account ${asset.issuer} to continue setup`);
+  }
+  return wallet;
+}
+
+// The remote deploy sent for the chain, the first of its steps.
+function remoteDeployOf(asset: SavedAsset, chain: Chain) {
+  const sent = setupOn(asset, chain.id).transactions[0];
+  if (!sent) throw new Error(`${asset.symbol}'s deployment to ${chain.name} hasn't been sent yet`);
+  return sent;
+}
+
+// The remote deploy's fee and Arc's gas for it, both in Arc's USDC, at today's max fee.
+async function remoteDeployCost(asset: SavedAsset, chain: Chain, wagmiConfig: Config, iris: SetupIris) {
+  const client = publicFor(wagmiConfig, ARC_TESTNET);
+  const [quote, fees] = await Promise.all([
+    iris.quoteDeployment({ crossChainId: asset.crossChainId, source: ARC_TESTNET, destination: chain }),
+    client.estimateFeesPerGas(),
+  ]);
+  return { quote, total: quote.feeTotal + DEPLOY_REMOTE_GAS * fees.maxFeePerGas };
+}
+
+async function sendRemoteDeploy(asset: SavedAsset, chain: Chain, wagmiConfig: Config, iris: SetupIris) {
+  const client = publicFor(wagmiConfig, ARC_TESTNET);
+  const wallet = await issuerWallet(asset, ARC_TESTNET, wagmiConfig);
+  // Quoted right before sending, since a quote expires within minutes.
+  const [{ quote, total }, balance] = await Promise.all([
+    remoteDeployCost(asset, chain, wagmiConfig, iris),
+    client.getBalance({ address: asset.issuer }),
+  ]);
+  if (balance < total) {
+    const { gasDecimals, gasSymbol, faucetUrl } = ARC_TESTNET;
+    throw new Error(
+      `Deploying on ${chain.name} needs ${formatTokenAmount(total, gasDecimals)} ${gasSymbol} on ${ARC_TESTNET.name} ` +
+        `for Circle's fee and gas, and your wallet holds ${formatTokenAmount(balance, gasDecimals)}. Get ${gasSymbol} at ${faucetUrl}.`,
+    );
+  }
+  const { request } = await client.simulateContract({
+    account: wallet.account,
+    address: CROSS_CHAIN_TOKEN_SERVICE,
+    abi: crossChainTokenServiceAbi,
+    functionName: "deployRemoteCrossChainToken",
+    args: [
+      asset.salt,
+      chain.cctpDomain,
+      // The protocol doesn't check these match Arc's, so they're the asset's own.
+      asset.name,
+      asset.symbol,
+      asset.decimals,
+      deploymentParams(asset, chain),
+      { signedQuote: quote.signedQuote, refundAddress: asset.issuer },
+    ],
+    value: quote.feeTotal,
+  });
+  return wallet.writeContract(request);
+}
+
+// The transaction that delivered the remote deploy, from Circle's forwarder or the wallet. Null
+// when it isn't found yet. A read that fails throws.
+async function findDeliveryOf(asset: SavedAsset, chain: Chain, attested: AttestedMessage, wagmiConfig: Config) {
+  const forwarded = await confirmedForward(publicFor(wagmiConfig, chain), attested);
+  if (forwarded) return forwarded;
+  const sent = await publicFor(wagmiConfig, ARC_TESTNET).getTransactionReceipt({ hash: remoteDeployOf(asset, chain) });
+  return findDelivery({ source: ARC_TESTNET, destination: chain }, attested.nonce, sent.blockNumber, wagmiConfig);
+}
+
+// Waits for Circle to deliver the remote deploy, and returns the transaction that did. Past the
+// forward timeout, or when Circle can't forward it, the wallet sends the receiveMessage instead,
+// paid in the chain's gas token. A delivery that already reverted is sent again without waiting.
+// The timeout runs from the remote deploy's block, so a resume after a refused delivery doesn't
+// wait for Circle all over again.
+async function deliverRemoteDeploy(
+  asset: SavedAsset,
+  chain: Chain,
+  wagmiConfig: Config,
+  iris: SetupIris,
+  options: SetupOptions,
+): Promise<Hash> {
+  const route = { source: ARC_TESTNET, destination: chain };
+  const pollIntervalMs = options.pollIntervalMs ?? POLL_INTERVAL_MS;
+  const forwardTimeoutMs = options.forwardTimeoutMs ?? FORWARD_TIMEOUT_MS;
+  const destinationClient = publicFor(wagmiConfig, chain);
+  const sentHash = remoteDeployOf(asset, chain);
+  const retrying = setupOn(asset, chain.id).sent !== null;
+
+  let message = await waitForAttestation(iris, route, sentHash, pollIntervalMs);
+  const arcClient = publicFor(wagmiConfig, ARC_TESTNET);
+  const { blockNumber } = await arcClient.getTransactionReceipt({ hash: sentHash });
+  const sentAtMs = Number((await arcClient.getBlock({ blockNumber })).timestamp) * 1000;
+  for (;;) {
+    if (await isNonceUsed(destinationClient, message.nonce)) {
+      const delivery = await findDeliveryOf(asset, chain, message, wagmiConfig);
+      if (!delivery) {
+        throw new Error(`${asset.symbol} was deployed on ${chain.name}, but its transaction isn't found yet. Try again in a moment.`);
+      }
+      return delivery;
+    }
+    if (isForwarding(message) && !retrying && Date.now() - sentAtMs < forwardTimeoutMs) {
+      await sleep(pollIntervalMs);
+      message = await waitForAttestation(iris, route, sentHash, pollIntervalMs);
+      continue;
+    }
+    // Null when Circle delivered it meanwhile, which the next pass finds.
+    const sent = await sendDelivery(route, message, wagmiConfig);
+    if (sent) return sent;
+  }
+}
+
+// Sends one step, or for a delivery waits on Circle's, and returns its hash without waiting for
+// it to land.
 export async function sendSetupStep(
   asset: SavedAsset,
   chain: Chain,
   stepIndex: number,
   wagmiConfig: Config,
+  iris: SetupIris,
+  options: SetupOptions = {},
 ): Promise<Hash> {
   checkCanSetUp(asset, chain);
   const step = setupStepsOn(chain)[stepIndex];
-  const client = publicFor(wagmiConfig, step.chain);
-  const wallet = await walletFor(wagmiConfig, step.chain);
-  // The cross-chain ID comes from the issuer's address, and the token's roles go to the issuer.
-  // Another account would pay for steps that register a different token, or none.
-  if (!isAddressEqual(wallet.account.address, asset.issuer)) {
-    throw new Error(`Switch your wallet to the issuer account ${asset.issuer} to continue setup`);
-  }
-
-  if (step.kind === "deploy") return wallet.sendTransaction({ data: deployData(asset, asset.issuer) });
-
-  const token = tokenOn(asset, step.chain);
-  if (step.kind === "register") {
-    const issuer = packAddress(asset.issuer);
-    const { request } = await client.simulateContract({
-      account: wallet.account,
-      address: CROSS_CHAIN_TOKEN_SERVICE,
-      abi: crossChainTokenServiceAbi,
-      functionName: "registerCustomToken",
-      args: [
-        asset.salt,
-        token,
-        {
-          tokenManagerType: BURN_MINT,
-          tokenManagerOwner: issuer,
-          tokenManagerOperator: issuer,
-          // Empty for an existing token: the token's own roles decide who mints.
-          tokenOwner: "0x",
-          tokenMinter: "0x",
-          // The rate limit is its own step, so a failed launch shows where it stopped.
-          tokenManagerSettings: { rateLimit: BigInt(0), maxTransferAmount: NO_TRANSFER_CAP },
-        },
-      ],
-    });
-    return wallet.writeContract(request);
-  }
-  if (step.kind === "grant-bridge") {
-    const tokenManager = await tokenManagerOn(client, asset, step.chain);
-    const { request } = await client.simulateContract({
-      account: wallet.account,
-      address: token,
-      abi: communityTokenAbi,
-      functionName: "setBridge",
-      args: [tokenManager],
-    });
-    return wallet.writeContract(request);
-  }
-  const tokenManager = await tokenManagerOn(client, asset, step.chain);
-  const { request } = await client.simulateContract({
+  if (step.kind === "deliver") return deliverRemoteDeploy(asset, chain, wagmiConfig, iris, options);
+  if (step.kind === "deploy-remote") return sendRemoteDeploy(asset, chain, wagmiConfig, iris);
+  const wallet = await issuerWallet(asset, ARC_TESTNET, wagmiConfig);
+  const { request } = await publicFor(wagmiConfig, ARC_TESTNET).simulateContract({
     account: wallet.account,
-    address: tokenManager,
-    abi: tokenManagerAbi,
-    functionName: "setRateLimit",
-    args: [DEFAULT_RATE_LIMIT_WHOLE_TOKENS * BigInt(10) ** BigInt(asset.decimals)],
+    ...deployCall(asset),
   });
   return wallet.writeContract(request);
 }
 
-// Whether a step after the deploy already happened onchain, saved or not.
-async function isStepDone(asset: SavedAsset, step: SetupStep, client: PublicClient) {
-  if (step.kind === "register") return (await findTokenManager(client, asset.crossChainId)) !== null;
-  const tokenManager = await findTokenManager(client, asset.crossChainId);
-  if (!tokenManager) return false;
-  if (step.kind === "grant-bridge") {
-    return isAddressEqual(await readBridge(client, tokenOn(asset, step.chain)), tokenManager);
-  }
-  return (await readRateLimit(client, tokenManager)) > BigInt(0);
+const DEPLOYED_EVENT = getAbiItem({ abi: crossChainTokenServiceAbi, name: "CrossChainTokenDeployed" });
+const DEPLOYMENT_STARTED_EVENT = getAbiItem({ abi: crossChainTokenServiceAbi, name: "CrossChainTokenDeploymentStarted" });
+
+// Not trusting the RPC to have applied the filter: the contract and token ID are checked too, so
+// another token's event is never taken for this one's.
+function isTokenLog(asset: SavedAsset, log: { removed: boolean; address: Address; args: { tokenId?: Hex } }) {
+  return (
+    !log.removed &&
+    isAddressEqual(log.address, CROSS_CHAIN_TOKEN_SERVICE) &&
+    log.args.tokenId?.toLowerCase() === asset.crossChainId.toLowerCase()
+  );
 }
 
-// The block the chain's token was deployed in. Every later step happened after it.
-async function deployBlock(asset: SavedAsset, chain: Chain, client: PublicClient) {
-  const deployIndex = setupStepsOn(chain).findIndex((step) => step.kind === "deploy");
-  const deployHash = setupOn(asset, chain.id).transactions[deployIndex];
-  if (!deployHash) throw new Error(`${asset.symbol} isn't deployed on ${chain.name} yet`);
-  return (await client.getTransactionReceipt({ hash: deployHash })).blockNumber;
-}
-
-// The transaction of a step that landed onchain but was never saved, found from its event.
-async function findStepTransaction(asset: SavedAsset, step: SetupStep, client: PublicClient): Promise<Hash | null> {
-  const fromBlock = await deployBlock(asset, step.chain, client);
-  if (step.kind === "register") {
-    return findInWindows(client, step.chain, fromBlock, async (from, to) => {
-      const logs = await client.request({
-        method: "eth_getLogs",
-        params: [{
-          address: CROSS_CHAIN_TOKEN_SERVICE,
-          topics: [CUSTOM_TOKEN_REGISTERED_TOPIC, asset.crossChainId],
-          fromBlock: toHex(from),
-          toBlock: toHex(to),
-        }],
-      });
-      return logs.map((log) => log.transactionHash);
-    });
-  }
-  const tokenManager = await tokenManagerOn(client, asset, step.chain);
-  if (step.kind === "grant-bridge") {
-    const token = tokenOn(asset, step.chain);
-    return findInWindows(client, step.chain, fromBlock, async (from, to) => {
-      const logs = await client.getLogs({
-        address: token,
-        event: getAbiItem({ abi: communityTokenAbi, name: "BridgeSet" }),
-        args: { bridge: tokenManager },
-        fromBlock: from,
-        toBlock: to,
-      });
-      return logs.map((log) => log.transactionHash);
-    });
-  }
-  return findInWindows(client, step.chain, fromBlock, async (from, to) => {
+// The deploy on Arc, from the block on.
+function findDeployEvent(client: PublicClient, asset: SavedAsset, fromBlock: bigint) {
+  return findInWindows(client, ARC_TESTNET, fromBlock, async (from, to) => {
     const logs = await client.getLogs({
-      address: tokenManager,
-      event: getAbiItem({ abi: tokenManagerAbi, name: "RateLimitSet" }),
+      address: CROSS_CHAIN_TOKEN_SERVICE,
+      event: DEPLOYED_EVENT,
+      args: { tokenId: asset.crossChainId },
       fromBlock: from,
       toBlock: to,
     });
-    // Registering logs a zero rate limit first. The step is the one that set a real one.
-    return logs.filter((log) => (log.args.rateLimit ?? BigInt(0)) > BigInt(0)).map((log) => log.transactionHash);
+    return logs.filter((log) => isTokenLog(asset, log)).map((log) => log.transactionHash);
   });
+}
+
+// The remote deploy to the chain, sent on Arc from the block on.
+function findRemoteDeployEvent(client: PublicClient, asset: SavedAsset, chain: Chain, fromBlock: bigint) {
+  return findInWindows(client, ARC_TESTNET, fromBlock, async (from, to) => {
+    const logs = await client.getLogs({
+      address: CROSS_CHAIN_TOKEN_SERVICE,
+      event: DEPLOYMENT_STARTED_EVENT,
+      args: { tokenId: asset.crossChainId },
+      fromBlock: from,
+      toBlock: to,
+    });
+    return logs
+      .filter((log) => isTokenLog(asset, log) && log.args.destinationDomain === chain.cctpDomain)
+      .map((log) => log.transactionHash);
+  });
+}
+
+// The block on Arc from when the asset was saved, less the skew margin. Its deploy came after.
+async function savedBlock(client: PublicClient, asset: SavedAsset) {
+  const latest = await client.getBlockNumber({ cacheTime: 0 });
+  const savedAt = BigInt(Math.floor(asset.createdAt.getTime() / 1000)) - CLOCK_SKEW_SECONDS;
+  return blockAtOrBefore(savedAt, latest, async (blockNumber) => (await client.getBlock({ blockNumber })).timestamp);
+}
+
+function notFoundError(step: SetupStep) {
+  return new Error(
+    `${step.label} on ${step.network.name} is done onchain, but we couldn't find its transaction to save. Try again in a minute.`,
+  );
+}
+
+// The transaction of a step that landed onchain but was never saved, even locally. Null when it
+// didn't land, so it's sent.
+async function findLandedStep(asset: SavedAsset, step: SetupStep, wagmiConfig: Config, iris: SetupIris) {
+  const deployed = (await findTokenManager(publicFor(wagmiConfig, step.chain), asset.crossChainId)) !== null;
+  if (step.kind === "deliver") {
+    if (!deployed) return null;
+    const found = await iris.findMessage({ source: ARC_TESTNET, destination: step.chain }, remoteDeployOf(asset, step.chain));
+    const delivery = found.state === "attested" ? await findDeliveryOf(asset, step.chain, found, wagmiConfig) : null;
+    if (!delivery) throw notFoundError(step);
+    return delivery;
+  }
+  // A step the wallet sent that's still pending isn't in the logs yet, and sending again could
+  // pay twice.
+  await checkNothingPending(wagmiConfig, ARC_TESTNET, asset.issuer, "this setup step");
+  const client = publicFor(wagmiConfig, ARC_TESTNET);
+  if (step.kind === "deploy") {
+    if (!deployed) return null;
+    const deploy = await findDeployEvent(client, asset, await savedBlock(client, asset));
+    if (!deploy) throw notFoundError(step);
+    return deploy;
+  }
+  // A remote deploy leaves nothing on Arc but its event, and it may not be delivered yet.
+  const arcDeploy = await client.getTransactionReceipt({ hash: setupOn(asset, ARC_TESTNET.id).transactions[0] });
+  const sent = await findRemoteDeployEvent(client, asset, step.chain, arcDeploy.blockNumber);
+  if (!sent && deployed) throw notFoundError(step);
+  return sent;
+}
+
+// The token's address on the chain, once its last step has landed.
+async function deployedToken(asset: SavedAsset, chain: Chain, wagmiConfig: Config) {
+  const client = publicFor(wagmiConfig, chain);
+  if (!(await findTokenManager(client, asset.crossChainId))) {
+    throw new Error(`${asset.symbol}'s deploy on ${chain.name} landed, but CCTP doesn't know the token there yet. Try again in a minute.`);
+  }
+  return readRegisteredToken(client, asset.crossChainId);
 }
 
 // Waits for a sent step to land, and saves how it ended. A step that didn't happen is saved as
@@ -266,43 +392,28 @@ async function finishSetupStep(
   chain: Chain,
   stepIndex: number,
   transactionHash: Hash,
-  client: PublicClient,
+  wagmiConfig: Config,
   records: SetupRecords,
 ) {
-  const step = setupStepsOn(chain)[stepIndex];
+  const steps = setupStepsOn(chain);
+  const step = steps[stepIndex];
+  const client = publicFor(wagmiConfig, step.network);
   let receipt;
   try {
     receipt = await waitForSent(client, transactionHash);
   } catch (error) {
     if (!(error instanceof ReplacedError)) throw error;
-    await records.saveProgress(asset.id, step.chain.id, stepIndex, "reverted", transactionHash, null);
+    await records.saveProgress(asset.id, chain.id, stepIndex, "reverted", transactionHash, null);
     throw new Error(`${error.message} You can try ${step.label} again.`, { cause: error });
   }
   if (receipt.status !== "success") {
-    await records.saveProgress(asset.id, step.chain.id, stepIndex, "reverted", receipt.transactionHash, null);
-    throw new Error(`${step.label} on ${step.chain.name} reverted, so you can try again.`);
+    await records.saveProgress(asset.id, chain.id, stepIndex, "reverted", receipt.transactionHash, null);
+    // The wallet's delivery reverts when Circle's landed first. The next pass saves Circle's.
+    if (step.kind === "deliver" && (await findTokenManager(publicFor(wagmiConfig, chain), asset.crossChainId))) return;
+    throw new Error(`${step.label} on ${step.network.name} reverted, so you can try again.`);
   }
-  let tokenAddress: Address | null = null;
-  if (step.kind === "deploy") {
-    if (!receipt.contractAddress) throw new Error(`${step.label} on ${step.chain.name} created no contract`);
-    tokenAddress = receipt.contractAddress;
-  }
-  await records.saveProgress(asset.id, step.chain.id, stepIndex, "confirmed", receipt.transactionHash, tokenAddress);
-}
-
-// The transaction of a step that landed onchain but was never saved, even locally. Null when
-// it didn't land.
-async function findLandedStep(asset: SavedAsset, step: SetupStep, client: PublicClient) {
-  // A deploy that landed with no record anywhere can't be told apart from no deploy, so it
-  // runs again. That leaves an unused contract, but never a broken token.
-  if (step.kind === "deploy" || !(await isStepDone(asset, step, client))) return null;
-  const hash = await findStepTransaction(asset, step, client);
-  if (!hash) {
-    throw new Error(
-      `${step.label} on ${step.chain.name} is done onchain, but we couldn't find its transaction to save. Try again in a minute.`,
-    );
-  }
-  return hash;
+  const tokenAddress = stepIndex === steps.length - 1 ? await deployedToken(asset, chain, wagmiConfig) : null;
+  await records.saveProgress(asset.id, chain.id, stepIndex, "confirmed", receipt.transactionHash, tokenAddress);
 }
 
 // A step sent before a reload cut off its save. Not the reverted one already saved, which a
@@ -320,13 +431,14 @@ async function startSetupStep(
   stepIndex: number,
   wagmiConfig: Config,
   records: SetupRecords,
+  iris: SetupIris,
+  options: SetupOptions,
 ) {
   const step = setupStepsOn(chain)[stepIndex];
-  const client = publicFor(wagmiConfig, chain);
   const transactionHash =
     unsavedStepOf(asset, chain, stepIndex, records) ??
-    (await findLandedStep(asset, step, client)) ??
-    (await sendSetupStep(asset, chain, stepIndex, wagmiConfig));
+    (await findLandedStep(asset, step, wagmiConfig, iris)) ??
+    (await sendSetupStep(asset, chain, stepIndex, wagmiConfig, iris, options));
   records.rememberUnsaved(asset.id, chain.id, stepIndex, transactionHash);
   // A reverted step did nothing, so it's sent again under a new transaction.
   if (setupOn(asset, chain.id).sent) {
@@ -341,7 +453,14 @@ async function startSetupStep(
 // Runs the chain's remaining setup steps in order. Each is saved the moment it's sent, so a
 // refresh waits for that transaction instead of sending the step again. Safe to call again after
 // any interruption.
-export async function continueSetup(assetId: string, chain: Chain, wagmiConfig: Config, records: SetupRecords) {
+export async function continueSetup(
+  assetId: string,
+  chain: Chain,
+  wagmiConfig: Config,
+  records: SetupRecords,
+  iris: SetupIris,
+  options: SetupOptions = {},
+) {
   const steps = setupStepsOn(chain);
   for (;;) {
     const asset = await records.fetchAsset(assetId);
@@ -351,27 +470,27 @@ export async function continueSetup(assetId: string, chain: Chain, wagmiConfig: 
     const stepIndex = transactions.length;
     if (stepIndex >= steps.length) return;
 
-    const client = publicFor(wagmiConfig, chain);
     const transactionHash =
       sent?.state === "pending"
         ? sent.transactionHash
-        : await startSetupStep(asset, chain, stepIndex, wagmiConfig, records);
-    await finishSetupStep(asset, chain, stepIndex, transactionHash, client, records);
+        : await startSetupStep(asset, chain, stepIndex, wagmiConfig, records, iris, options);
+    await finishSetupStep(asset, chain, stepIndex, transactionHash, wagmiConfig, records);
   }
 }
 
-// What setting the token up on the chain costs, in that chain's gas token, at today's max fee.
-export async function estimateSetupCost(
-  issuer: Address,
-  config: AssetConfig,
-  chain: Chain,
-  wagmiConfig: Config,
-): Promise<bigint> {
-  const client = publicFor(wagmiConfig, chain);
-  const [deployGas, fees] = await Promise.all([
-    client.estimateGas({ account: issuer, data: deployData(config, issuer) }),
+// What launching on Arc costs, in Arc's USDC, at today's max fee. Estimated with a fresh salt,
+// since any salt the issuer hasn't used deploys the same way.
+export async function estimateLaunchCost(issuer: Address, config: AssetConfig, wagmiConfig: Config): Promise<bigint> {
+  const client = publicFor(wagmiConfig, ARC_TESTNET);
+  const [gas, fees] = await Promise.all([
+    client.estimateContractGas({ account: issuer, ...deployCall({ ...config, issuer, salt: newSalt() }) }),
     client.estimateFeesPerGas(),
   ]);
-  const stepGas = measuredGas(chain);
-  return (deployGas + stepGas.register + stepGas.grantBridge + stepGas.rateLimit) * fees.maxFeePerGas;
+  return gas * fees.maxFeePerGas;
+}
+
+// What enabling the chain costs, in Arc's USDC: Circle's fee and Arc's gas. Circle's delivery is
+// in the fee. Only a delivery the wallet makes itself costs the chain's own gas token.
+export async function estimateNetworkCost(asset: SavedAsset, chain: Chain, wagmiConfig: Config, iris: SetupIris) {
+  return (await remoteDeployCost(asset, chain, wagmiConfig, iris)).total;
 }

@@ -23,7 +23,7 @@ import type { Config } from "wagmi";
 import type { IssuerMintActivity, MintState } from "@/lib/activity";
 import type { SavedAsset } from "@/lib/assets";
 import { ARC_TESTNET } from "@/lib/chains";
-import { communityTokenAbi } from "./artifacts";
+import { crossChainTokenAbi } from "./abis";
 import { isRevert } from "./service";
 import { tokenOn } from "./setup";
 import { publicFor, ReplacedError, waitForSent, walletFor } from "./wallet";
@@ -38,12 +38,12 @@ export async function sendIssuerMint(asset: SavedAsset, recipient: Address, amou
     ({ request } = await client.simulateContract({
       account: wallet.account,
       address: tokenOn(asset, ARC_TESTNET),
-      abi: communityTokenAbi,
+      abi: crossChainTokenAbi,
       functionName: "mint",
       args: [recipient, amount],
     }));
   } catch (error) {
-    if (isRevert(error, "MintNotAllowed")) {
+    if (isRevert(error, "NotMinter")) {
       throw new Error(`Only the issuer wallet can mint ${asset.symbol}`, { cause: error });
     }
     throw error;
@@ -143,7 +143,7 @@ export async function estimateMintCost(asset: SavedAsset, wagmiConfig: Config) {
     client.estimateContractGas({
       account: asset.issuer,
       address: tokenOn(asset, ARC_TESTNET),
-      abi: communityTokenAbi,
+      abi: crossChainTokenAbi,
       functionName: "mint",
       args: [asset.issuer, BigInt(1)],
     }),

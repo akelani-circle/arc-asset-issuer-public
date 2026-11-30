@@ -77,13 +77,12 @@ import {
   MAX_NAME_LENGTH,
   MAX_SYMBOL_LENGTH,
   RWA_CATEGORIES,
-  setupStepsOn,
   type AssetConfig,
   type AssetType,
   type RwaCategory,
 } from "@/lib/assets";
 import { newSalt } from "@/lib/cctp/encoding";
-import { estimateSetupCost } from "@/lib/cctp/setup";
+import { estimateLaunchCost } from "@/lib/cctp/setup";
 import { ARC_TESTNET } from "@/lib/chains";
 import { formatTokenAmount, shortenHex } from "@/lib/format";
 import { AssetAvatar } from "./asset-avatar";
@@ -680,13 +679,13 @@ function Review({ config, image, onBack, onLaunched }: ReviewProps) {
   );
 }
 
-// One transaction per setup step, paid in Arc's gas token. A launch sets up Arc only.
+// One deploy transaction, paid in Arc's gas token. A launch sets up Arc only.
 function EstimatedCosts({ issuer, config }: { issuer: Address; config: AssetConfig }) {
   const wagmiConfig = useConfig();
   const chain = ARC_TESTNET;
   const costs = useQuery({
-    queryKey: ["setup-cost", issuer, chain.id, config],
-    queryFn: () => estimateSetupCost(issuer, config, chain, wagmiConfig),
+    queryKey: ["launch-cost", issuer, config],
+    queryFn: () => estimateLaunchCost(issuer, config, wagmiConfig),
     // Shown inline, so a failed estimate doesn't replace the page and lose the form.
     throwOnError: false,
   });
@@ -694,7 +693,7 @@ function EstimatedCosts({ issuer, config }: { issuer: Address; config: AssetConf
   const cost = costs.data;
   return (
     <DetailList>
-      <DetailRow label={`${chain.name}, ${setupStepsOn(chain).length} transactions`}>
+      <DetailRow label={`Deploy on ${chain.name}`}>
         {cost === undefined ? (
           <Spinner />
         ) : (
@@ -718,7 +717,7 @@ function LaunchProgress({ assetId }: { assetId: string }) {
         <DialogDescription>
           {complete
             ? "Setup is done. Supply starts at zero until you mint."
-            : "Sign each transaction. If setup stops, you can resume it from the asset page."}
+            : "Sign the deploy in your wallet. If setup stops, you can resume it from the asset page."}
         </DialogDescription>
       </DialogHeader>
       <DialogBody>

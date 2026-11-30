@@ -16,7 +16,40 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// The parts of Circle's CCTP contracts this app calls. Checked against Arc Testnet on 2026-10-21.
+// The parts of Circle's CCTP contracts this app calls. Checked against the verified source on Arc
+// Testnet's explorer on 2026-11-20.
+
+// Who owns and runs the token and its TokenManager, and its transfer limits, as both deploys and
+// their event carry them.
+const deploymentParams = {
+  name: "params",
+  type: "tuple",
+  components: [
+    { name: "tokenManagerType", type: "uint8" },
+    { name: "tokenManagerOwner", type: "bytes" },
+    { name: "tokenManagerOperator", type: "bytes" },
+    { name: "tokenOwner", type: "bytes" },
+    { name: "tokenMinter", type: "bytes" },
+    {
+      name: "tokenManagerSettings",
+      type: "tuple",
+      components: [
+        { name: "rateLimit", type: "uint256" },
+        { name: "maxTransferAmount", type: "uint256" },
+      ],
+    },
+  ],
+} as const;
+
+// An Iris fee quote, paid with the call's value. A refund goes to refundAddress.
+const quoteClaim = {
+  name: "claim",
+  type: "tuple",
+  components: [
+    { name: "signedQuote", type: "bytes" },
+    { name: "refundAddress", type: "address" },
+  ],
+} as const;
 
 export const crossChainTokenServiceAbi = [
   {
@@ -54,34 +87,62 @@ export const crossChainTokenServiceAbi = [
     outputs: [{ name: "token", type: "address" }],
   },
   // The live tuple has no initialSupply, unlike Circle's docs. Encoding one makes the call revert.
+  // Deploys the CrossChainToken and its TokenManager on this chain, at addresses CREATE3 derives
+  // from the token ID, so they're the same on every chain.
   {
     type: "function",
-    name: "registerCustomToken",
+    name: "deployCrossChainToken",
     stateMutability: "payable",
     inputs: [
       { name: "salt", type: "bytes32" },
-      { name: "tokenAddress", type: "address" },
-      {
-        name: "params",
-        type: "tuple",
-        components: [
-          { name: "tokenManagerType", type: "uint8" },
-          { name: "tokenManagerOwner", type: "bytes" },
-          { name: "tokenManagerOperator", type: "bytes" },
-          { name: "tokenOwner", type: "bytes" },
-          { name: "tokenMinter", type: "bytes" },
-          {
-            name: "tokenManagerSettings",
-            type: "tuple",
-            components: [
-              { name: "rateLimit", type: "uint256" },
-              { name: "maxTransferAmount", type: "uint256" },
-            ],
-          },
-        ],
-      },
+      { name: "name", type: "string" },
+      { name: "symbol", type: "string" },
+      { name: "decimals", type: "uint8" },
+      deploymentParams,
     ],
     outputs: [{ name: "tokenId", type: "bytes32" }],
+  },
+  // Sends a CCTP message that deploys the token on the destination. Paid for with an Iris quote.
+  {
+    type: "function",
+    name: "deployRemoteCrossChainToken",
+    stateMutability: "payable",
+    inputs: [
+      { name: "salt", type: "bytes32" },
+      { name: "destinationDomain", type: "uint32" },
+      { name: "name", type: "string" },
+      { name: "symbol", type: "string" },
+      { name: "decimals", type: "uint8" },
+      deploymentParams,
+      quoteClaim,
+    ],
+    outputs: [{ name: "tokenId", type: "bytes32" }],
+  },
+  // Emitted once the token and its TokenManager exist on this chain: by the local deploy, or by
+  // Circle's delivery of a remote one.
+  {
+    type: "event",
+    name: "CrossChainTokenDeployed",
+    inputs: [
+      { name: "tokenId", type: "bytes32", indexed: true },
+      { name: "tokenAddress", type: "address", indexed: false },
+      { name: "name", type: "string", indexed: false },
+      { name: "symbol", type: "string", indexed: false },
+      { name: "decimals", type: "uint8", indexed: false },
+    ],
+  },
+  // Emitted on the home chain when a remote deploy is sent.
+  {
+    type: "event",
+    name: "CrossChainTokenDeploymentStarted",
+    inputs: [
+      { name: "tokenId", type: "bytes32", indexed: true },
+      { name: "destinationDomain", type: "uint32", indexed: false },
+      { name: "name", type: "string", indexed: false },
+      { name: "symbol", type: "string", indexed: false },
+      { name: "decimals", type: "uint8", indexed: false },
+      { ...deploymentParams, indexed: false },
+    ],
   },
   {
     type: "function",
@@ -103,14 +164,7 @@ export const crossChainTokenServiceAbi = [
       { name: "destinationAddress", type: "bytes" },
       { name: "destinationCaller", type: "bytes32" },
       { name: "minFinalityThreshold", type: "uint32" },
-      {
-        name: "claim",
-        type: "tuple",
-        components: [
-          { name: "signedQuote", type: "bytes" },
-          { name: "refundAddress", type: "address" },
-        ],
-      },
+      quoteClaim,
       { name: "autoExecuteHookData", type: "bool" },
       { name: "hookData", type: "bytes" },
     ],
@@ -121,6 +175,17 @@ export const crossChainTokenServiceAbi = [
     name: "TokenNotRegistered",
     inputs: [{ name: "tokenId", type: "bytes32" }],
   },
+  {
+    type: "error",
+    name: "TokenAlreadyRegistered",
+    inputs: [{ name: "tokenId", type: "bytes32" }],
+  },
+  {
+    type: "error",
+    name: "UntrustedDomain",
+    inputs: [{ name: "domain", type: "uint32" }],
+  },
+  { type: "error", name: "InsufficientMsgValue", inputs: [] },
   // The token's (OpenZeppelin ERC20), passed up through crossChainTransfer when the TokenManager
   // can't pull the amount. Declared here so viem names it instead of showing 0xfb8f41b2.
   {
@@ -134,13 +199,9 @@ export const crossChainTokenServiceAbi = [
   },
 ] as const;
 
-// Emitted by the service when registerCustomToken runs, with the token ID as the first indexed topic.
-// Circle hasn't published its name, so it's matched by topic.
-export const CUSTOM_TOKEN_REGISTERED_TOPIC =
-  "0xf6d20b0d669ca25f63eea76efedd4771e2b789f88ef94de6b1a71fc2621db640";
-
 // Emitted by the service on every crossChainTransfer burn. Topics: token ID, sender, destination
-// domain, each padded to 32 bytes. The second data word is the amount. Matched by topic, like above.
+// domain, each padded to 32 bytes. The second data word is the amount. Matched by topic, since the
+// app doesn't decode it.
 export const CROSS_CHAIN_TRANSFER_TOPIC =
   "0x9003c1284d3c991786f6aacd68abf9063ca9e8efb694a4a96ed8ee984b591531";
 
@@ -159,17 +220,73 @@ export const tokenManagerAbi = [
     inputs: [],
     outputs: [{ name: "", type: "uint256" }],
   },
+] as const;
+
+// The CrossChainToken the service deploys, behind its proxy. Only its minters mint: the issuer on
+// Arc, and the TokenManager on every chain.
+export const crossChainTokenAbi = [
   {
     type: "function",
-    name: "setRateLimit",
+    name: "totalSupply",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "balanceOf",
+    stateMutability: "view",
+    inputs: [{ name: "account", type: "address" }],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "allowance",
+    stateMutability: "view",
+    inputs: [
+      { name: "owner", type: "address" },
+      { name: "spender", type: "address" },
+    ],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "approve",
     stateMutability: "nonpayable",
-    inputs: [{ name: "rateLimit", type: "uint256" }],
+    inputs: [
+      { name: "spender", type: "address" },
+      { name: "value", type: "uint256" },
+    ],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "mint",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "to", type: "address" },
+      { name: "amount", type: "uint256" },
+    ],
     outputs: [],
   },
   {
-    type: "event",
-    name: "RateLimitSet",
-    inputs: [{ name: "rateLimit", type: "uint256", indexed: false }],
+    type: "function",
+    name: "isMinter",
+    stateMutability: "view",
+    inputs: [{ name: "account", type: "address" }],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "owner",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "error",
+    name: "NotMinter",
+    inputs: [{ name: "caller", type: "address" }],
   },
 ] as const;
 

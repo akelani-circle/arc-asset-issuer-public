@@ -28,10 +28,10 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { findDeployment, isChainEnabled, setupOn, setupStepsOn, type SavedAsset } from "@/lib/assets";
-import { estimateSetupCost } from "@/lib/cctp/setup";
+import { estimateNetworkCost } from "@/lib/cctp/setup";
 import { addressUrl, ARC_TESTNET, DESTINATION_CHAINS, type Chain } from "@/lib/chains";
 import { formatTokenAmount } from "@/lib/format";
-import { isAnySetupRunning, setupKey, useAssetStore } from "./asset-store";
+import { iris, isAnySetupRunning, setupKey, useAssetStore } from "./asset-store";
 import { DetailList, DetailRow } from "./details";
 import { ErrorAlert } from "./error-alert";
 import { ExplorerLink } from "./explorer-link";
@@ -97,9 +97,7 @@ function NetworkRow({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
       {state === "setting-up" && (
         <>
           <SetupProgress asset={asset} chain={chain} />
-          {/* A setup that stopped for lack of gas resumes once the wallet is topped up. */}
-          <SetupCost asset={asset} chain={chain} />
-          <FaucetLink chain={chain} />
+          <SetupFunding asset={asset} chain={chain} />
         </>
       )}
       {state === "not-enabled" && <EnableNetwork asset={asset} chain={chain} />}
@@ -116,6 +114,29 @@ function networkState(asset: SavedAsset, chain: Chain, running: boolean, failed:
   return "not-enabled";
 }
 
+// What a stopped setup needs to resume. Before the Arc step, that's Circle's fee and gas in Arc's
+// USDC. After it, the fee is paid, and only a delivery from the wallet costs the chain's gas token.
+function SetupFunding({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
+  const nextStep = setupStepsOn(chain)[setupOn(asset, chain.id).transactions.length];
+  if (nextStep?.kind === "deliver") {
+    return (
+      <>
+        <p className="text-sm text-muted-foreground">
+          Circle&apos;s fee is paid. If Circle can&apos;t deliver the token, you deliver it yourself,
+          paying gas in {chain.gasSymbol} on {chain.name}.
+        </p>
+        <FaucetLink chain={chain} />
+      </>
+    );
+  }
+  return (
+    <>
+      <SetupCost asset={asset} chain={chain} />
+      <FaucetLink chain={ARC_TESTNET} />
+    </>
+  );
+}
+
 function NetworkBadge({ state }: { state: NetworkState }) {
   if (state === "enabled") return <Badge variant="success">Enabled</Badge>;
   if (state === "setting-up") return <Badge variant="outline">Setting up</Badge>;
@@ -129,12 +150,12 @@ function TokenLink({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
   return <ExplorerLink href={addressUrl(chain, deployment.tokenAddress)} value={deployment.tokenAddress} />;
 }
 
-// What enabling costs, paid in the network's own gas token.
+// What enabling costs: Circle's fee and the gas for one transaction, both in Arc's USDC.
 function SetupCost({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
   const wagmiConfig = useConfig();
   const cost = useQuery({
-    queryKey: ["setup-cost", asset.issuer, chain.id, asset.id],
-    queryFn: () => estimateSetupCost(asset.issuer, asset, chain, wagmiConfig),
+    queryKey: ["network-cost", asset.id, chain.id],
+    queryFn: () => estimateNetworkCost(asset, chain, wagmiConfig, iris),
     // Shown in the row, so one network's failed estimate doesn't replace the page.
     throwOnError: false,
   });
@@ -142,11 +163,11 @@ function SetupCost({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
   if (cost.error) return <ErrorAlert error={cost.error} />;
   return (
     <DetailList>
-      <DetailRow label={`Estimated cost, ${setupStepsOn(chain).length} transactions`}>
+      <DetailRow label={`Estimated cost, paid on ${ARC_TESTNET.name}`}>
         {cost.data === undefined ? (
           <Spinner />
         ) : (
-          `~${formatTokenAmount(cost.data, chain.gasDecimals)} ${chain.gasSymbol}`
+          `~${formatTokenAmount(cost.data, ARC_TESTNET.gasDecimals)} ${ARC_TESTNET.gasSymbol}`
         )}
       </DetailRow>
     </DetailList>
@@ -167,7 +188,7 @@ function FaucetLink({ chain }: { chain: Chain }) {
   );
 }
 
-// What enabling costs and where to get the gas. Waits while any of the asset's setups runs.
+// What enabling costs and where to get the USDC. Waits while any of the asset's setups runs.
 function EnableNetwork({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
   const { runningSetups, enableNetwork } = useAssetStore();
   const running = runningSetups.includes(setupKey(asset.id, chain.id));
@@ -176,6 +197,10 @@ function EnableNetwork({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
   return (
     <div className="flex flex-col gap-3">
       <SetupCost asset={asset} chain={chain} />
+      <p className="text-sm text-muted-foreground">
+        One transaction on {ARC_TESTNET.name}, then Circle deploys the token on {chain.name}. If Circle
+        can&apos;t, you deliver it yourself, paying gas in {chain.gasSymbol}.
+      </p>
       {!chain.testedOnchain && (
         <p className="text-sm text-muted-foreground">
           Set up from Circle&apos;s docs, but not yet run onchain by this app. Try a small transfer first.
@@ -186,7 +211,7 @@ function EnableNetwork({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
           {running ? <Spinner data-icon="inline-start" /> : <Network data-icon="inline-start" />}
           Enable
         </Button>
-        <FaucetLink chain={chain} />
+        <FaucetLink chain={ARC_TESTNET} />
       </div>
     </div>
   );

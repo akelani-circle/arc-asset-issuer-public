@@ -35,11 +35,10 @@ import {
 import { createConfig } from "wagmi";
 import { vi } from "vitest";
 import { ARBITRUM_SEPOLIA, ARC_TESTNET, BASE_SEPOLIA, type Chain } from "@/lib/chains";
-import { crossChainTokenServiceAbi, messageTransmitterAbi, tokenManagerAbi } from "./abis";
-import { communityTokenAbi } from "./artifacts";
+import { crossChainTokenAbi, crossChainTokenServiceAbi, messageTransmitterAbi, tokenManagerAbi } from "./abis";
 
 // Every contract function the app calls. Their selectors don't clash, so one ABI decodes them all.
-const CONTRACTS_ABI = [...communityTokenAbi, ...crossChainTokenServiceAbi, ...tokenManagerAbi, ...messageTransmitterAbi];
+const CONTRACTS_ABI = [...crossChainTokenAbi, ...crossChainTokenServiceAbi, ...tokenManagerAbi, ...messageTransmitterAbi];
 // Widened, so the node can answer any of those functions by name.
 const ANY_CONTRACT_ABI: Abi = CONTRACTS_ABI;
 
@@ -139,6 +138,8 @@ export function fakeNode(chain: Chain) {
     sent,
     nextHash: vi.fn<() => Hash>(() => `0x${"e2".repeat(32)}`),
     receipt: receiptState,
+    // How the transaction ended. Every one ends as receipt.status unless a test tells them apart.
+    statusOf: vi.fn<(hash: Hash) => FakeReceipt["status"]>(() => receiptState.status),
     blockNumber: BigInt(150),
     logs: vi.fn<(filter: LogFilter) => FakeLog[]>(() => []),
     // Null when the last sent transaction lands as sent.
@@ -192,7 +193,7 @@ export function fakeNode(chain: Chain) {
       gasUsed: toHex(node.gas),
       logs: [],
       logsBloom: EMPTY_BLOOM,
-      status: node.receipt.status === "success" ? "0x1" : "0x0",
+      status: node.statusOf(hash) === "success" ? "0x1" : "0x0",
       to: null,
       transactionIndex: "0x0",
       type: "0x2",

@@ -1,6 +1,6 @@
 # Arc Asset Issuer
 
-Launch and manage a token on Arc Testnet, then transfer it to other test networks with [CCTP for non-USDC assets](https://developers.circle.com/cctp/expanded-assets). This [Next.js](https://nextjs.org/docs) sample uses [Supabase](https://supabase.com/docs) and a browser wallet to demonstrate token deployment, minting, and cross-chain transfers. Choose a community token or a real-world asset demo token.
+Launch and manage a token on Arc Testnet, then transfer it to other test networks with [CCTP for non-USDC assets](https://developers.circle.com/cctp/expanded-assets). Tokens use CCTP's [native token deployment](https://developers.circle.com/cctp/expanded-assets/quickstarts/deploy-native-crosschain-token): the issuer pays in USDC on Arc to launch the token and to deploy it on other networks. This [Next.js](https://nextjs.org/docs) sample uses [Supabase](https://supabase.com/docs) and a browser wallet to demonstrate token deployment, minting, and cross-chain transfers. Choose a community token or a real-world asset demo token.
 
 ![The My assets page, with community tokens and real-world assets](public/screenshot.png)
 
@@ -23,7 +23,7 @@ Launch and manage a token on Arc Testnet, then transfer it to other test network
 
 - **Launch an asset** — Set its name, symbol, decimals, and image. Real-world asset demos also include issuer details and a supporting-document link.
 - **Mint tokens** — The issuer creates new supply on Arc Testnet.
-- **Enable networks** — Deploy the token on a destination network and configure its CCTP connection.
+- **Enable networks** — Deploy the token on a destination network from Arc, paid in USDC. Circle delivers the deployment.
 - **Transfer tokens** — Send between Arc and an enabled network, with progress tracking and a retry option for failed delivery.
 - **Track activity** — View assets, balances, setup progress, mints, and transfers. Interrupted setup can be resumed.
 
@@ -32,7 +32,7 @@ Launch and manage a token on Arc Testnet, then transfer it to other test network
 - **Node.js v22+** — Install via [nvm](https://github.com/nvm-sh/nvm) (`nvm use` will read the `.nvmrc` file)
 - **Docker Desktop** — required to run Supabase locally. [Install Docker Desktop](https://www.docker.com/products/docker-desktop/)
 - **A browser wallet** — such as [MetaMask](https://metamask.io/), funded with testnet USDC from the [Circle faucet](https://faucet.circle.com)
-  - To enable a network or send from it, also the gas token of that network (see [Networks](#networks))
+  - To send tokens from another network, also that network's gas token (see [Networks](#networks)). Enabling a network needs it only if Circle can't deliver the deployment and you deliver it yourself
   - If your wallet already has Arc Testnet with the old `rpc.testnet.arc.network` RPC, change it to `https://rpc.testnet.arc.io`. Arc moved to `arc.io` and the old address no longer resolves
 
 ## Getting Started
@@ -72,15 +72,17 @@ Launch and manage a token on Arc Testnet, then transfer it to other test network
 ## How It Works
 
 1. Connect a browser wallet and sign a message to sign in through Supabase.
-2. Review the token settings and launch the asset on Arc Testnet. The app deploys an ERC-20 contract and sets up its CCTP connection.
-3. Mint tokens as the issuer. To transfer them across chains, enable a destination network first; this requires four setup transactions paid in that network's gas token.
+2. Review the token settings and launch the asset on Arc Testnet. One transaction calls `deployCrossChainToken` on CCTP's `CrossChainTokenService`, which deploys the token and its TokenManager with the transfer rate limit already set.
+3. Mint tokens as the issuer. To transfer them across chains, enable a destination network first. One transaction on Arc calls `deployRemoteCrossChainToken`, paying Circle's quoted fee in USDC, and Circle delivers the deployment to that network. If Circle can't, the app delivers it from your wallet, paying gas on that network.
 4. Transfer tokens with CCTP: tokens are burned on the source chain and minted on the destination. Transfers use standard finality, with forwarding where supported and manual completion for recovery.
 
-The app uses [wagmi](https://wagmi.sh/) and [viem](https://viem.sh/) to call CCTP contracts and APIs directly. [Hardhat](https://hardhat.org/) builds the [OpenZeppelin](https://www.openzeppelin.com/contracts)-based contracts. Supabase stores asset metadata and progress; images are stored in Supabase Storage.
+Only the issuer mints new supply, and only on Arc. On every other network, the token has no owner and no minter except its TokenManager, so tokens there only appear when CCTP mints what was burned elsewhere. The issuer owns and operates every TokenManager, so it can change the rate limits.
+
+The app uses [wagmi](https://wagmi.sh/) and [viem](https://viem.sh/) to call CCTP contracts and APIs directly. It deploys no contracts of its own. Supabase stores asset metadata, including real-world asset details, and progress; images are stored in Supabase Storage.
 
 ## Networks
 
-New supply is issued on Arc Testnet. Transfers go between Arc and an enabled network; direct transfers between two destination networks are unsupported. Fund your wallet with each network's gas token before using it.
+New supply is issued on Arc Testnet. Transfers go between Arc and an enabled network; direct transfers between two destination networks are unsupported. Fund your wallet with a network's gas token before sending tokens from it.
 
 | Network | Chain ID in the app | CCTP domain | Gas token | Faucet |
 | --- | --- | --- | --- | --- |
@@ -143,9 +145,6 @@ There's no sign-up. Connect a browser wallet and sign a message to prove it's yo
 - `npm run lint` — Run ESLint
 - `npm test` — Run the unit tests with Vitest
 - `npm run test:testnet` — Run live testnet tests (see [Testing](#testing))
-- `npm run contracts:build` — Compile the contracts in `contracts/` with Hardhat
-- `npm run contracts:test` — Run the contract tests with Hardhat
-- `npm run contracts:export` — Compile the contracts and write their ABIs and bytecode to `lib/cctp/artifacts.ts` for the app to deploy
 - `npm run db:start` — Start local Supabase (applies migrations on first start)
 - `npm run db:stop` — Stop the local Supabase instance
 - `npm run db:status` — Show local Supabase URLs and API keys
@@ -156,9 +155,15 @@ There's no sign-up. Connect a browser wallet and sign a message to prove it's yo
 
 ## Testing
 
-Run `npm test` for Vitest unit tests and `npm run contracts:test` for Hardhat contract tests.
+Run `npm test` for the Vitest unit tests.
 
-`npm run test:testnet` deploys, mints, and transfers tokens on real test networks. Set `DEV_PRIVATE_KEY` to a throwaway wallet funded with Arc Testnet USDC and each destination's gas token. `TESTNET_DESTINATIONS` defaults to `ethereum-sepolia`; use a comma-separated list to test other networks.
+`npm run test:testnet` deploys, mints, and transfers tokens on real test networks. Set `DEV_PRIVATE_KEY` to a throwaway wallet funded with Arc Testnet USDC and each destination's gas token. Each deployment to another network costs about 0.4 USDC on Arc. To run only the setup tests for Ethereum Sepolia:
+
+```bash
+npm run test:testnet -- lib/cctp/setup.testnet.ts -t "Ethereum Sepolia"
+```
+
+`TESTNET_DESTINATIONS` defaults to `ethereum-sepolia`; use a comma-separated list to test other networks.
 
 The transfer tests mint 1,000 tokens, send 250 to each destination and 100 back, and check the supply. They also cover recovery of a burn that was not saved. Ethereum Sepolia finality can take 15–20 minutes. To run only the transfer tests:
 
@@ -179,7 +184,9 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting guidelines. Please re
 ## Known Testnet Limitations
 
 - **Transfer records are not verified onchain.** A signed-in wallet can save inaccurate transaction hashes. This can create fake activity or block another user's transfer record by claiming its hash first. It does not give access to that user's funds. More than 100 recorded holders causes the asset page's supply and balances to show an error. A production version needs server-side verification of transaction hashes.
+- **Supply in transit comes from saved transfers.** The asset page's supply is read from the chains, so it leaves out tokens burned on one network and not yet minted on the other. It shows those separately, counted from transfers saved in this app. A transfer made outside the app isn't counted there, and because records aren't verified, an inaccurate record can change that figure, but not the supply.
 - **Four destination networks are untested.** See [Networks](#networks).
+- **Assets from earlier versions are deleted.** Earlier versions deployed their own token contract. The migration `20261120120000_native_token_deployment.sql` deletes those assets, with their mints and transfers, since the app can no longer manage them.
 - **Real-world asset information is demonstration data.** Issuer details and documents do not verify real asset backing.
 
 ## Legal

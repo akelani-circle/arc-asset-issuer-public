@@ -22,7 +22,7 @@ import { createWalletClient, type Address } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it, vi } from "vitest";
 import { ARC_TESTNET } from "@/lib/chains";
-import { communityTokenAbi } from "./artifacts";
+import { crossChainTokenAbi } from "./abis";
 import { mintOnce, sendIssuerMint } from "./mint";
 import { account, launch, memoryMintRecords, publicClient, transport, wagmiConfig } from "./testnet-support";
 import { walletFor } from "./wallet";
@@ -42,8 +42,8 @@ describe("issuer minting on Arc Testnet", () => {
     const send = () => sendIssuerMint(asset, recipient, BigInt(1000), wagmiConfig);
     const transactionHash = await mintOnce({ read: () => null, write: () => {}, clear: () => {} }, send, records, wagmiConfig);
     expect(records.current()).toEqual({ state: "confirmed", transactionHash });
-    expect(await publicClient.readContract({ address: token, abi: communityTokenAbi, functionName: "balanceOf", args: [recipient] })).toBe(BigInt(1000));
-    expect(await publicClient.readContract({ address: token, abi: communityTokenAbi, functionName: "issuedSupply" })).toBe(BigInt(1000));
+    expect(await publicClient.readContract({ address: token, abi: crossChainTokenAbi, functionName: "balanceOf", args: [recipient] })).toBe(BigInt(1000));
+    expect(await publicClient.readContract({ address: token, abi: crossChainTokenAbi, functionName: "totalSupply" })).toBe(BigInt(1000));
 
     // A fresh wallet with no gas: the simulation stops it, so it's never asked to sign.
     const stranger = createWalletClient({ account: privateKeyToAccount(generatePrivateKey()), chain: ARC_TESTNET.network, transport });

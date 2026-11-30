@@ -54,8 +54,6 @@ import {
   BurnNotHeldError,
   checkTransfer,
   findLandedBurn,
-  isForwardDelivered,
-  isForwarding,
   quoteTransfer,
   resumeBlock,
   sendTransfer,
@@ -1666,29 +1664,5 @@ describe("advanceTransfer", () => {
     }
     expect(findMessage).not.toHaveBeenCalled();
     expect(base.sent).toHaveLength(0);
-  });
-});
-
-describe("isForwardDelivered", () => {
-  it("is delivered when Iris says the forward minted", () => {
-    expect(isForwardDelivered("COMPLETE")).toBe(true);
-  });
-
-  it("isn't delivered while the forward is pending, sent, confirmed, failed, unknown or unnamed", () => {
-    for (const forwardState of ["PENDING", "SENT", "CONFIRMED", "FAILED", "complete", "SOMETHING_NEW", null]) {
-      expect(isForwardDelivered(forwardState)).toBe(false);
-    }
-  });
-});
-
-describe("isForwarding", () => {
-  it("is Circle's delivery while Circle forwards it", () => {
-    expect(isForwarding({ forwarded: true, forwardState: null })).toBe(true);
-    expect(isForwarding({ forwarded: true, forwardState: "CONFIRMED" })).toBe(true);
-  });
-
-  it("is the sender's delivery when the route didn't forward, or Circle gave up", () => {
-    expect(isForwarding({ forwarded: false, forwardState: null })).toBe(false);
-    expect(isForwarding({ forwarded: true, forwardState: "FAILED" })).toBe(false);
   });
 });
