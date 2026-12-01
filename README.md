@@ -73,7 +73,7 @@ Launch and manage a token on Arc Testnet, then transfer it to other test network
 
 1. Connect a browser wallet and sign a message to sign in through Supabase.
 2. Review the token settings and launch the asset on Arc Testnet. One transaction calls `deployCrossChainToken` on CCTP's `CrossChainTokenService`, which deploys the token and its TokenManager with the transfer rate limit already set.
-3. Mint tokens as the issuer. To transfer them across chains, enable a destination network first. One transaction on Arc calls `deployRemoteCrossChainToken`, paying Circle's quoted fee in USDC, and Circle delivers the deployment to that network. If Circle can't, the app delivers it from your wallet, paying gas on that network.
+3. Mint tokens as the issuer. To transfer them across chains, enable a destination network first. One transaction on Arc calls `deployRemoteCrossChainToken` and pays Circle's quoted fee in USDC. When the quote includes forwarding, Circle delivers the deployment. If the quote requires manual delivery, the app shows the destination gas requirement before you submit the Arc transaction. If forwarding fails after submission, you can deliver the deployment from your wallet using the destination gas token.
 4. Transfer tokens with CCTP: tokens are burned on the source chain and minted on the destination. Transfers use standard finality, with forwarding where supported and manual completion for recovery.
 
 Only the issuer mints new supply, and only on Arc. On every other network, the token has no owner and no minter except its TokenManager, so tokens there only appear when CCTP mints what was burned elsewhere. The issuer owns and operates every TokenManager, so it can change the rate limits.
@@ -94,7 +94,7 @@ New supply is issued on Arc Testnet. Transfers go between Arc and an enabled net
 | Base Sepolia | `base-sepolia` | 6 | ETH | [Base faucets](https://docs.base.org/base-chain/tools/network-faucets) |
 | Polygon PoS Amoy | `polygon-amoy` | 7 | POL | [Polygon faucet](https://faucet.polygon.technology) |
 
-Arc, Ethereum Sepolia, and Base Sepolia are marked as tested onchain in [lib/chains.ts](lib/chains.ts). The other four networks are configured but marked "Not yet tested" in the app.
+Native deployment has been tested on Arc and Ethereum Sepolia. The other five networks, including Base Sepolia, are marked "Not yet tested" in the app. See [lib/chains.ts](lib/chains.ts).
 
 Public RPCs are configured by default. If requests are rate limited, set an optional RPC override below. Recovery searches read recent events, so older transfers may need an RPC with more history.
 
@@ -163,7 +163,7 @@ Run `npm test` for the Vitest unit tests.
 npm run test:testnet -- lib/cctp/setup.testnet.ts -t "Ethereum Sepolia"
 ```
 
-`TESTNET_DESTINATIONS` defaults to `ethereum-sepolia`; use a comma-separated list to test other networks.
+`TESTNET_DESTINATIONS` defaults to `ethereum-sepolia`. To validate the native deployment and transfers on Base Sepolia, set `TESTNET_DESTINATIONS=base-sepolia` when running the transfer tests below.
 
 The transfer tests mint 1,000 tokens, send 250 to each destination and 100 back, and check the supply. They also cover recovery of a burn that was not saved. Ethereum Sepolia finality can take 15–20 minutes. To run only the transfer tests:
 
@@ -185,7 +185,7 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting guidelines. Please re
 
 - **Transfer records are not verified onchain.** A signed-in wallet can save inaccurate transaction hashes. This can create fake activity or block another user's transfer record by claiming its hash first. It does not give access to that user's funds. More than 100 recorded holders causes the asset page's supply and balances to show an error. A production version needs server-side verification of transaction hashes.
 - **Supply in transit comes from saved transfers.** The asset page's supply is read from the chains, so it leaves out tokens burned on one network and not yet minted on the other. It shows those separately, counted from transfers saved in this app. A transfer made outside the app isn't counted there, and because records aren't verified, an inaccurate record can change that figure, but not the supply.
-- **Four destination networks are untested.** See [Networks](#networks).
+- **Five destination networks are untested for native deployment.** See [Networks](#networks).
 - **Assets from earlier versions are deleted.** Earlier versions deployed their own token contract. The migration `20261120120000_native_token_deployment.sql` deletes those assets, with their mints and transfers, since the app can no longer manage them.
 - **Real-world asset information is demonstration data.** Issuer details and documents do not verify real asset backing.
 

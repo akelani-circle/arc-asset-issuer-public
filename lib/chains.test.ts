@@ -72,11 +72,10 @@ describe("chains", () => {
     ]);
   });
 
-  it("marks only Arc, Ethereum Sepolia and Base Sepolia as tested onchain", () => {
+  it("marks only Arc and Ethereum Sepolia as tested for native deployment", () => {
     expect(CHAINS.filter((chain) => chain.testedOnchain).map((chain) => chain.id)).toEqual([
       ARC_TESTNET.id,
       ETHEREUM_SEPOLIA.id,
-      BASE_SEPOLIA.id,
     ]);
   });
 

@@ -18,7 +18,7 @@
 
 // Searching a chain's history: log queries in windows the RPCs accept, and finding the block at a time.
 
-import type { Hash, PublicClient } from "viem";
+import type { PublicClient } from "viem";
 import type { Chain } from "@/lib/chains";
 
 // The block ranges from fromBlock to lastBlock, both included, each at most windowBlocks long.
@@ -30,20 +30,20 @@ export function* logWindows(fromBlock: bigint, lastBlock: bigint, windowBlocks: 
   }
 }
 
-// The first matching transaction from fromBlock to toBlock (the latest block when left out),
+// The first match from fromBlock to toBlock (the latest block when left out),
 // searched one window at a time, each within the chain's RPC limit.
-export async function findInWindows(
+export async function findInWindows<Match>(
   client: PublicClient,
   chain: Pick<Chain, "logWindowBlocks">,
   fromBlock: bigint,
-  search: (from: bigint, to: bigint) => Promise<(Hash | null)[]>,
+  search: (from: bigint, to: bigint) => Promise<(Match | null)[]>,
   toBlock?: bigint,
 ) {
   // Uncached: a cached block number can predate a transaction that just landed, and miss it.
   const lastBlock = toBlock ?? (await client.getBlockNumber({ cacheTime: 0 }));
   for (const { from, to } of logWindows(fromBlock, lastBlock, chain.logWindowBlocks)) {
-    const found = (await search(from, to)).find((hash) => hash !== null);
-    if (found) return found;
+    const found = (await search(from, to)).find((match) => match !== null);
+    if (found !== undefined) return found;
   }
   return null;
 }

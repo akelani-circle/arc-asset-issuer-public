@@ -18,11 +18,12 @@
 
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
-import { Network, OpenNewWindow } from "iconoir-react";
+import { useQuery, type UseQueryResult } from "@tanstack/react-query";
+import { Network, OpenNewWindow, WarningTriangle } from "iconoir-react";
 import { Fragment } from "react";
 import { isAddressEqual } from "viem";
 import { useConfig } from "wagmi";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -31,7 +32,7 @@ import { findDeployment, isChainEnabled, setupOn, setupStepsOn, type SavedAsset 
 import { estimateNetworkCost } from "@/lib/cctp/setup";
 import { addressUrl, ARC_TESTNET, DESTINATION_CHAINS, type Chain } from "@/lib/chains";
 import { formatTokenAmount } from "@/lib/format";
-import { iris, isAnySetupRunning, setupKey, useAssetStore } from "./asset-store";
+import { iris, isAnySetupRunning, networkCostKey, setupKey, useAssetStore } from "./asset-store";
 import { DetailList, DetailRow } from "./details";
 import { ErrorAlert } from "./error-alert";
 import { ExplorerLink } from "./explorer-link";
@@ -39,6 +40,7 @@ import { SetupProgress } from "./setup-progress";
 import { useWallet } from "./wallet";
 
 type NetworkState = "enabled" | "setting-up" | "not-enabled";
+type NetworkCostQuery = Pick<UseQueryResult<Awaited<ReturnType<typeof estimateNetworkCost>>>, "data" | "error">;
 
 // The networks holders can move the asset to from Arc. The issuer sees every one, to enable it.
 export function AssetNetworks({ asset }: { asset: SavedAsset }) {
@@ -75,8 +77,20 @@ function EnabledNetworks({ asset }: { asset: SavedAsset }) {
 
 function NetworkRow({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
   const { runningSetups, failures } = useAssetStore();
+  const wagmiConfig = useConfig();
   const key = setupKey(asset.id, chain.id);
   const state = networkState(asset, chain, runningSetups.includes(key), failures[key] !== undefined);
+  const setup = setupOn(asset, chain.id);
+  const nextStep = setupStepsOn(chain)[setup.transactions.length];
+  const needsQuote = nextStep?.kind === "deploy-remote" && setup.sent?.state !== "pending";
+  const cost = useQuery({
+    queryKey: networkCostKey(asset.id, chain.id),
+    queryFn: () => estimateNetworkCost(asset, chain, wagmiConfig, iris),
+    enabled: needsQuote,
+    // One network's failed quote only affects its own row.
+    throwOnError: false,
+  });
+  const manualDelivery = needsQuote && !cost.error && cost.data?.forwarded === false;
 
   return (
     <section className="flex flex-col gap-3">
@@ -96,11 +110,17 @@ function NetworkRow({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
       )}
       {state === "setting-up" && (
         <>
-          <SetupProgress asset={asset} chain={chain} />
-          <SetupFunding asset={asset} chain={chain} />
+          {needsQuote && (
+            <>
+              <SetupCost cost={cost} chain={chain} />
+              <FaucetLink chain={ARC_TESTNET} />
+            </>
+          )}
+          <SetupProgress asset={asset} chain={chain} allowManualDelivery={manualDelivery} />
+          {nextStep?.kind === "deliver" && <DeliveryFunding chain={chain} />}
         </>
       )}
-      {state === "not-enabled" && <EnableNetwork asset={asset} chain={chain} />}
+      {state === "not-enabled" && <EnableNetwork asset={asset} chain={chain} cost={cost} manualDelivery={manualDelivery} />}
     </section>
   );
 }
@@ -114,25 +134,13 @@ function networkState(asset: SavedAsset, chain: Chain, running: boolean, failed:
   return "not-enabled";
 }
 
-// What a stopped setup needs to resume. Before the Arc step, that's Circle's fee and gas in Arc's
-// USDC. After it, the fee is paid, and only a delivery from the wallet costs the chain's gas token.
-function SetupFunding({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
-  const nextStep = setupStepsOn(chain)[setupOn(asset, chain.id).transactions.length];
-  if (nextStep?.kind === "deliver") {
-    return (
-      <>
-        <p className="text-sm text-muted-foreground">
-          Circle&apos;s fee is paid. If Circle can&apos;t deliver the token, you deliver it yourself,
-          paying gas in {chain.gasSymbol} on {chain.name}.
-        </p>
-        <FaucetLink chain={chain} />
-      </>
-    );
-  }
+function DeliveryFunding({ chain }: { chain: Chain }) {
   return (
     <>
-      <SetupCost asset={asset} chain={chain} />
-      <FaucetLink chain={ARC_TESTNET} />
+      <p className="text-sm text-muted-foreground">
+        Circle&apos;s fee is paid. If you deliver the deployment yourself, you&apos;ll pay gas in {chain.gasSymbol} on {chain.name}.
+      </p>
+      <FaucetLink chain={chain} />
     </>
   );
 }
@@ -150,27 +158,30 @@ function TokenLink({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
   return <ExplorerLink href={addressUrl(chain, deployment.tokenAddress)} value={deployment.tokenAddress} />;
 }
 
-// What enabling costs: Circle's fee and the gas for one transaction, both in Arc's USDC.
-function SetupCost({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
-  const wagmiConfig = useConfig();
-  const cost = useQuery({
-    queryKey: ["network-cost", asset.id, chain.id],
-    queryFn: () => estimateNetworkCost(asset, chain, wagmiConfig, iris),
-    // Shown in the row, so one network's failed estimate doesn't replace the page.
-    throwOnError: false,
-  });
-
+function SetupCost({ cost, chain }: { cost: NetworkCostQuery; chain: Chain }) {
   if (cost.error) return <ErrorAlert error={cost.error} />;
   return (
-    <DetailList>
-      <DetailRow label={`Estimated cost, paid on ${ARC_TESTNET.name}`}>
-        {cost.data === undefined ? (
-          <Spinner />
-        ) : (
-          `~${formatTokenAmount(cost.data, ARC_TESTNET.gasDecimals)} ${ARC_TESTNET.gasSymbol}`
-        )}
-      </DetailRow>
-    </DetailList>
+    <>
+      <DetailList>
+        <DetailRow label={`Estimated cost, paid on ${ARC_TESTNET.name}`}>
+          {cost.data === undefined ? (
+            <Spinner />
+          ) : (
+            `~${formatTokenAmount(cost.data.total, ARC_TESTNET.gasDecimals)} ${ARC_TESTNET.gasSymbol}`
+          )}
+        </DetailRow>
+      </DetailList>
+      {cost.data?.forwarded === false && (
+        <Alert variant="warning">
+          <WarningTriangle />
+          <AlertTitle>{chain.gasSymbol} required on {chain.name}</AlertTitle>
+          <AlertDescription>
+            Circle forwarding is unavailable for this quote. After paying on Arc, you&apos;ll send a separate transaction on {chain.name} to deliver the deployment.
+            <FaucetLink chain={chain} />
+          </AlertDescription>
+        </Alert>
+      )}
+    </>
   );
 }
 
@@ -189,27 +200,33 @@ function FaucetLink({ chain }: { chain: Chain }) {
 }
 
 // What enabling costs and where to get the USDC. Waits while any of the asset's setups runs.
-function EnableNetwork({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
+function EnableNetwork({ asset, chain, cost, manualDelivery }: {
+  asset: SavedAsset;
+  chain: Chain;
+  cost: NetworkCostQuery;
+  manualDelivery: boolean;
+}) {
   const { runningSetups, enableNetwork } = useAssetStore();
   const running = runningSetups.includes(setupKey(asset.id, chain.id));
   const anyRunning = isAnySetupRunning(runningSetups, asset.id);
 
   return (
     <div className="flex flex-col gap-3">
-      <SetupCost asset={asset} chain={chain} />
-      <p className="text-sm text-muted-foreground">
-        One transaction on {ARC_TESTNET.name}, then Circle deploys the token on {chain.name}. If Circle
-        can&apos;t, you deliver it yourself, paying gas in {chain.gasSymbol}.
-      </p>
+      <SetupCost cost={cost} chain={chain} />
+      {cost.data?.forwarded === true && !cost.error && (
+        <p className="text-sm text-muted-foreground">
+          One transaction on {ARC_TESTNET.name}, then Circle delivers the deployment on {chain.name}.
+        </p>
+      )}
       {!chain.testedOnchain && (
         <p className="text-sm text-muted-foreground">
-          Set up from Circle&apos;s docs, but not yet run onchain by this app. Try a small transfer first.
+          Native deployment on this network is awaiting onchain testing.
         </p>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        <Button disabled={anyRunning} onClick={() => enableNetwork(asset, chain)}>
+        <Button disabled={anyRunning} onClick={() => enableNetwork(asset, chain, manualDelivery)}>
           {running ? <Spinner data-icon="inline-start" /> : <Network data-icon="inline-start" />}
-          Enable
+          {manualDelivery ? "Enable with manual delivery" : "Enable"}
         </Button>
         <FaucetLink chain={ARC_TESTNET} />
       </div>

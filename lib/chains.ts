@@ -55,8 +55,7 @@ export type Chain = {
   // stopped. An RPC's logs index can trail the node that gave the latest block number, and then
   // answers for the newest blocks come back empty instead of failing.
   logLagMarginBlocks: bigint;
-  // Setup and a transfer each way have run onchain here. The others are configured from Circle's
-  // docs but never run, so the app marks them "Not yet tested".
+  // Native deployment has run onchain here. Other networks are marked "Not yet tested".
   testedOnchain: boolean;
 };
 
@@ -198,7 +197,7 @@ export const BASE_SEPOLIA = toChain(
     cctpDomain: 6,
     logWindowBlocks: BASE_SEPOLIA_LOG_WINDOW_BLOCKS,
     logLagMarginBlocks: TWO_SECOND_BLOCK_LAG_MARGIN,
-    testedOnchain: true,
+    testedOnchain: false,
   },
   withRpcUrl(baseSepolia, process.env.NEXT_PUBLIC_RPC_BASE_SEPOLIA),
 );

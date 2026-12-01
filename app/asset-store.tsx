@@ -90,6 +90,10 @@ export function setupKey(assetId: string, chainId: ChainId) {
   return `${assetId}:${chainId}`;
 }
 
+export function networkCostKey(assetId: string, chainId: ChainId) {
+  return ["network-cost", assetId, chainId];
+}
+
 // Whether any of the asset's setups runs. One runs per asset at a time, since each asks the same
 // wallet to sign, so every Enable and Resume waits while one does.
 export function isAnySetupRunning(runningSetups: string[], assetId: string) {
@@ -141,9 +145,9 @@ type AssetStore = {
   // Why the last run of a setup, mint or transfer stopped, by setupKey, mint or transfer ID.
   failures: Partial<Record<string, string>>;
   launchAsset: (asset: LaunchRequest) => Promise<void>;
-  resumeSetup: (asset: SavedAsset, chain: Chain) => void;
+  resumeSetup: (asset: SavedAsset, chain: Chain, allowManualDelivery?: boolean) => void;
   // Sets the asset up on another network, after Arc, so holders can move it there.
-  enableNetwork: (asset: SavedAsset, chain: Chain) => void;
+  enableNetwork: (asset: SavedAsset, chain: Chain, allowManualDelivery?: boolean) => void;
   mint: (order: MintOrder) => Promise<Hash>;
   // Waits for a mint sent before a refresh, and saves how it ended.
   finishMint: (mint: IssuerMintActivity) => void;
@@ -274,7 +278,7 @@ export function AssetStoreProvider({ children }: { children: React.ReactNode }) 
     }
   }
 
-  function runSetup(assetId: string, chain: Chain) {
+  function runSetup(assetId: string, chain: Chain, allowManualDelivery = false) {
     // The buttons wait while one runs. This holds if two clicks land before the page re-renders.
     if (isAnySetupRunning([...running.current], assetId)) return;
     void runInBackground(setupKey(assetId, chain.id), setRunningSetups, () =>
@@ -291,8 +295,8 @@ export function AssetStoreProvider({ children }: { children: React.ReactNode }) 
         findUnsaved: findUnsavedStep,
         rememberUnsaved: rememberUnsavedStep,
         forgetUnsaved: forgetUnsavedStep,
-      }, iris),
-    );
+      }, iris, { allowManualDelivery }),
+    ).then(() => queryClient.invalidateQueries({ queryKey: networkCostKey(assetId, chain.id) }));
   }
 
   function mintRecords(order: MintOrder): MintRecords {
@@ -400,8 +404,8 @@ export function AssetStoreProvider({ children }: { children: React.ReactNode }) 
       await refresh();
       runSetup(asset.id, ARC_TESTNET);
     },
-    resumeSetup: (asset, chain) => runSetup(asset.id, chain),
-    enableNetwork: (asset, chain) => runSetup(asset.id, chain),
+    resumeSetup: (asset, chain, allowManualDelivery) => runSetup(asset.id, chain, allowManualDelivery),
+    enableNetwork: (asset, chain, allowManualDelivery) => runSetup(asset.id, chain, allowManualDelivery),
     mint: (order) => {
       if (!address) throw new Error("Sign in with the issuer wallet to mint");
       return mintOnce(

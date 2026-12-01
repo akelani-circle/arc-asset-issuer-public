@@ -288,6 +288,26 @@ describe("sendSetupStep", () => {
     ]);
   });
 
+  it("won't sign if the refreshed quote requires manual delivery and the estimate showed forwarding", async () => {
+    const asset = makeAsset(ARC_ENABLED);
+    await expect(estimateNetworkCost(asset, BASE_SEPOLIA, chains.wagmiConfig, iris)).resolves.toMatchObject({ forwarded: true });
+    iris.quoteDeployment.mockResolvedValueOnce({ ...QUOTE, forwarded: false });
+
+    await expect(sendSetupStep(asset, BASE_SEPOLIA, 0, chains.wagmiConfig, iris)).rejects.toThrow(
+      "You'll need ETH on Base Sepolia to deliver it",
+    );
+    expect(arc.read).not.toHaveBeenCalledWith(expect.objectContaining({ functionName: "deployRemoteCrossChainToken" }));
+    expect(arc.sent).toHaveLength(0);
+  });
+
+  it("submits a quote without forwarding after the issuer opts into manual delivery", async () => {
+    iris.quoteDeployment.mockResolvedValueOnce({ ...QUOTE, forwarded: false });
+
+    await sendSetupStep(makeAsset(ARC_ENABLED), BASE_SEPOLIA, 0, chains.wagmiConfig, iris, { allowManualDelivery: true });
+
+    expect(onlySent()).toMatchObject({ functionName: "deployRemoteCrossChainToken", value: FEE });
+  });
+
   it("stops before signing when the wallet can't pay Circle's fee and the gas on Arc", async () => {
     arc.nativeBalance = FEE;
     await expect(sendSetupStep(makeAsset(ARC_ENABLED), BASE_SEPOLIA, 0, chains.wagmiConfig, iris)).rejects.toThrow(
@@ -489,6 +509,52 @@ describe("continueSetup", () => {
     expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "confirmed", SPED_UP_HASH, TOKEN);
   });
 
+  it("recovers a deploy sped up before a reload even with another wallet transaction pending", async () => {
+    arc.knows.mockImplementation((hash) => hash !== DEPLOY_HASH);
+    arc.logs.mockReturnValue([deployedLog(SPED_UP_HASH)]);
+    arc.nonces.pending = arc.nonces.latest + 1;
+    answerSetupReads(arc, { deployed: () => true });
+    const store = records(makeAsset({ ...NOT_DEPLOYED, setups: setupsOn(ARC_TESTNET, [], { transactionHash: DEPLOY_HASH, state: "pending" }) }));
+
+    vi.useFakeTimers();
+    const waiting = run(store);
+    await vi.runAllTimersAsync();
+    await waiting;
+
+    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "confirmed", SPED_UP_HASH, TOKEN);
+    expect(arc.sent).toHaveLength(0);
+  });
+
+  it("offers a separate retry for a missing hash when no matching deployment or pending transaction exists", async () => {
+    arc.knows.mockImplementation((hash) => hash !== DEPLOY_HASH);
+    const store = records(makeAsset({ ...NOT_DEPLOYED, setups: setupsOn(ARC_TESTNET, [], { transactionHash: DEPLOY_HASH, state: "pending" }) }));
+
+    vi.useFakeTimers();
+    const waiting = expect(run(store)).rejects.toThrow("Check your wallet activity before using Resume setup to retry");
+    await vi.runAllTimersAsync();
+    await waiting;
+    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "reverted", DEPLOY_HASH, null);
+    expect(arc.sent).toHaveLength(0);
+
+    await run(store);
+    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, ARC_TESTNET.id, 0, "confirmed", SENT_HASH, TOKEN);
+    expect(arc.sent).toHaveLength(1);
+  });
+
+  it("keeps a missing hash pending when the wallet still has a pending transaction", async () => {
+    arc.knows.mockImplementation((hash) => hash !== DEPLOY_HASH);
+    arc.nonces.pending = arc.nonces.latest + 1;
+    const store = records(makeAsset({ ...NOT_DEPLOYED, setups: setupsOn(ARC_TESTNET, [], { transactionHash: DEPLOY_HASH, state: "pending" }) }));
+
+    vi.useFakeTimers();
+    const waiting = expect(run(store)).rejects.toThrow("still pending on Arc Testnet");
+    await vi.runAllTimersAsync();
+    await waiting;
+
+    expect(store.saveProgress).not.toHaveBeenCalled();
+    expect(arc.sent).toHaveLength(0);
+  });
+
   it("saves a deploy the wallet cancelled as reverted, and sends it again on resume", async () => {
     arc.replace.mockImplementation((sent: SentTransaction) => ({ hash: SPED_UP_HASH, to: sent.from, data: "0x", value: BigInt(0) }));
     answerSetupReads(arc, { deployed: () => false });
@@ -560,7 +626,12 @@ describe("continueSetup", () => {
     expect(store.saveSent).not.toHaveBeenCalled();
   });
 
-  it("enables another network: sends from Arc, then saves Circle's delivery and the token there", async () => {
+  it.each([true, false])("enables another network with the Arc launch receipt available: %s", async (hasLaunchReceipt) => {
+    if (!hasLaunchReceipt) {
+      arc.knows.mockImplementation((hash) => hash !== DEPLOY_HASH);
+      const savedAt = BigInt(makeAsset().createdAt.getTime() / 1000);
+      arc.timestampOf.mockImplementation((block) => savedAt - BigInt(1000) + block * BigInt(10));
+    }
     let delivered = false;
     answerSetupReads(base, { deployed: () => delivered, delivered: () => delivered });
     iris.findMessage.mockImplementation(async () => {
@@ -569,6 +640,7 @@ describe("continueSetup", () => {
     });
     const store = records(makeAsset(ARC_ENABLED));
     await run(store, BASE_SEPOLIA);
+    expect(arc.logs).toHaveBeenCalledWith(expect.objectContaining({ fromBlock: BigInt(hasLaunchReceipt ? 100 : 40) }));
     expect(onlySent().functionName).toBe("deployRemoteCrossChainToken");
     expect(base.sent).toHaveLength(0);
     expect(store.saveSent.mock.calls.map((call) => [call[1], call[2], call[3]])).toEqual([
@@ -580,6 +652,39 @@ describe("continueSetup", () => {
       [BASE_SEPOLIA.id, 1, "confirmed", TOKEN],
     ]);
     expect(setupOn(store.current(), ARC_TESTNET.id)).toEqual(setupOn(makeAsset(ARC_ENABLED), ARC_TESTNET.id));
+  });
+
+  it("tracks the replacement hash of a remote request instead of paying Circle again", async () => {
+    arc.knows.mockImplementation((hash) => hash !== REMOTE_DEPLOY_HASH);
+    arc.logs.mockReturnValue([startedLog(SPED_UP_HASH)]);
+    answerSetupReads(base, { deployed: () => true, delivered: () => true });
+    const store = records(makeAsset({
+      ...ARC_ENABLED,
+      setups: { ...ARC_ENABLED.setups, ...setupsOn(BASE_SEPOLIA, [], { transactionHash: REMOTE_DEPLOY_HASH, state: "pending" }) },
+    }));
+
+    vi.useFakeTimers();
+    const waiting = run(store, BASE_SEPOLIA);
+    await vi.runAllTimersAsync();
+    await waiting;
+
+    expect(store.saveProgress).toHaveBeenCalledWith(ASSET_ID, BASE_SEPOLIA.id, 0, "confirmed", SPED_UP_HASH, null);
+    expect(iris.findMessage).toHaveBeenCalledWith({ source: ARC_TESTNET, destination: BASE_SEPOLIA }, SPED_UP_HASH);
+    expect(iris.quoteDeployment).not.toHaveBeenCalled();
+    expect(arc.sent).toHaveLength(0);
+  });
+
+  it("uses the remote deployment event for the forwarding window when Arc has pruned its receipt", async () => {
+    arc.knows.mockImplementation((hash) => hash !== REMOTE_DEPLOY_HASH);
+    arc.logs.mockReturnValue([startedLog(REMOTE_DEPLOY_HASH)]);
+    arc.timestampOf.mockReturnValue(BigInt(Math.floor(Date.now() / 1000) - 11 * 60));
+    iris.findMessage.mockResolvedValue(attested());
+    base.nativeBalance = FUNDED;
+
+    await sendSetupStep(makeAsset(BASE_SENT), BASE_SEPOLIA, 1, chains.wagmiConfig, iris);
+
+    expect(onlySent(base).functionName).toBe("receiveMessage");
+    expect(arc.sent).toHaveLength(0);
   });
 
   it("refuses to enable another network before Arc is enabled, before any signature", async () => {
@@ -648,11 +753,13 @@ describe("estimateLaunchCost", () => {
 });
 
 describe("estimateNetworkCost", () => {
-  it("is Circle's quoted fee plus the remote deploy's gas on Arc, paying nothing on the network", async () => {
+  it.each([true, false])("returns the Arc cost and whether the quote includes forwarding: %s", async (forwarded) => {
     arc.tip = BigInt(20_000_000_000);
     base.tip = BigInt(999);
-    await expect(estimateNetworkCost(makeAsset(ARC_ENABLED), BASE_SEPOLIA, chains.wagmiConfig, iris)).resolves.toBe(
-      FEE + DEPLOY_REMOTE_GAS * BigInt(20_000_000_000),
-    );
+    iris.quoteDeployment.mockResolvedValueOnce({ ...QUOTE, forwarded });
+    await expect(estimateNetworkCost(makeAsset(ARC_ENABLED), BASE_SEPOLIA, chains.wagmiConfig, iris)).resolves.toEqual({
+      total: FEE + DEPLOY_REMOTE_GAS * BigInt(20_000_000_000),
+      forwarded,
+    });
   });
 });

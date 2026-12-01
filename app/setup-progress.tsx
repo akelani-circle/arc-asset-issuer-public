@@ -32,7 +32,11 @@ import { useWallet } from "./wallet";
 
 // Each step that deploys the token on one network. An interrupted setup resumes from the first
 // undone step.
-export function SetupProgress({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
+export function SetupProgress({ asset, chain, allowManualDelivery = false }: {
+  asset: SavedAsset;
+  chain: Chain;
+  allowManualDelivery?: boolean;
+}) {
   const { runningSetups, failures } = useAssetStore();
   const key = setupKey(asset.id, chain.id);
   const running = runningSetups.includes(key);
@@ -65,14 +69,20 @@ export function SetupProgress({ asset, chain }: { asset: SavedAsset; chain: Chai
           <AlertDescription>{failure}</AlertDescription>
         </Alert>
       )}
-      {!running && !isChainEnabled(asset, chain.id) && <ResumeSetup asset={asset} chain={chain} />}
+      {!running && !isChainEnabled(asset, chain.id) && (
+        <ResumeSetup asset={asset} chain={chain} allowManualDelivery={allowManualDelivery} />
+      )}
     </div>
   );
 }
 
 // Only the issuer signs setup, so only the issuer can pick it back up. Waits while another of
 // the asset's setups runs, since both would ask the same wallet to sign.
-function ResumeSetup({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
+function ResumeSetup({ asset, chain, allowManualDelivery }: {
+  asset: SavedAsset;
+  chain: Chain;
+  allowManualDelivery: boolean;
+}) {
   const { resumeSetup, runningSetups } = useAssetStore();
   const { address } = useWallet();
 
@@ -86,10 +96,10 @@ function ResumeSetup({ asset, chain }: { asset: SavedAsset; chain: Chain }) {
     <Button
       className="self-start"
       disabled={isAnySetupRunning(runningSetups, asset.id)}
-      onClick={() => resumeSetup(asset, chain)}
+      onClick={() => resumeSetup(asset, chain, allowManualDelivery)}
     >
       <Refresh data-icon="inline-start" />
-      Resume setup
+      {allowManualDelivery ? "Resume with manual delivery" : "Resume setup"}
     </Button>
   );
 }

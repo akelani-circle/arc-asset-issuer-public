@@ -22,7 +22,17 @@
 // browser the moment it's sent, then saved as pending, and a step that landed with no record is
 // found onchain, so no step is sent, or paid for, twice.
 
-import { getAbiItem, isAddressEqual, type Address, type Hash, type Hex, type PublicClient } from "viem";
+import {
+  getAbiItem,
+  isAddressEqual,
+  TransactionNotFoundError,
+  WaitForTransactionReceiptTimeoutError,
+  type Address,
+  type Hash,
+  type Hex,
+  type PublicClient,
+  type TransactionReceipt,
+} from "viem";
 import type { Config } from "wagmi";
 import {
   findDeployment,
@@ -48,6 +58,7 @@ import {
   CLOCK_SKEW_SECONDS,
   confirmedForward,
   findDelivery,
+  findReceipt,
   FORWARD_TIMEOUT_MS,
   isForwarding,
   isNonceUsed,
@@ -83,7 +94,11 @@ export type SetupRecords = {
 // A remote deploy is quoted by Iris, and its delivery tracked there.
 export type SetupIris = Pick<ReturnType<typeof createIris>, "quoteDeployment" | "findMessage">;
 
-export type SetupOptions = { forwardTimeoutMs?: number; pollIntervalMs?: number };
+export type SetupOptions = {
+  allowManualDelivery?: boolean;
+  forwardTimeoutMs?: number;
+  pollIntervalMs?: number;
+};
 
 // The CCTP token ID. The same issuer and salt give the same ID on every chain.
 export async function computeCrossChainId(client: PublicClient, issuer: Address, salt: Hex) {
@@ -184,7 +199,7 @@ async function remoteDeployCost(asset: SavedAsset, chain: Chain, wagmiConfig: Co
   return { quote, total: quote.feeTotal + DEPLOY_REMOTE_GAS * fees.maxFeePerGas };
 }
 
-async function sendRemoteDeploy(asset: SavedAsset, chain: Chain, wagmiConfig: Config, iris: SetupIris) {
+async function sendRemoteDeploy(asset: SavedAsset, chain: Chain, wagmiConfig: Config, iris: SetupIris, options: SetupOptions) {
   const client = publicFor(wagmiConfig, ARC_TESTNET);
   const wallet = await issuerWallet(asset, ARC_TESTNET, wagmiConfig);
   // Quoted right before sending, since a quote expires within minutes.
@@ -192,6 +207,12 @@ async function sendRemoteDeploy(asset: SavedAsset, chain: Chain, wagmiConfig: Co
     remoteDeployCost(asset, chain, wagmiConfig, iris),
     client.getBalance({ address: asset.issuer }),
   ]);
+  if (!quote.forwarded && !options.allowManualDelivery) {
+    throw new Error(
+      `Circle can't forward this deployment. You'll need ${chain.gasSymbol} on ${chain.name} to deliver it. ` +
+        "Review the quote before continuing with manual delivery.",
+    );
+  }
   if (balance < total) {
     const { gasDecimals, gasSymbol, faucetUrl } = ARC_TESTNET;
     throw new Error(
@@ -224,8 +245,8 @@ async function sendRemoteDeploy(asset: SavedAsset, chain: Chain, wagmiConfig: Co
 async function findDeliveryOf(asset: SavedAsset, chain: Chain, attested: AttestedMessage, wagmiConfig: Config) {
   const forwarded = await confirmedForward(publicFor(wagmiConfig, chain), attested);
   if (forwarded) return forwarded;
-  const sent = await publicFor(wagmiConfig, ARC_TESTNET).getTransactionReceipt({ hash: remoteDeployOf(asset, chain) });
-  return findDelivery({ source: ARC_TESTNET, destination: chain }, attested.nonce, sent.blockNumber, wagmiConfig);
+  const block = await remoteDeployBlock(publicFor(wagmiConfig, ARC_TESTNET), asset, chain);
+  return findDelivery({ source: ARC_TESTNET, destination: chain }, attested.nonce, block, wagmiConfig);
 }
 
 // Waits for Circle to deliver the remote deploy, and returns the transaction that did. Past the
@@ -248,9 +269,7 @@ async function deliverRemoteDeploy(
   const retrying = setupOn(asset, chain.id).sent !== null;
 
   let message = await waitForAttestation(iris, route, sentHash, pollIntervalMs);
-  const arcClient = publicFor(wagmiConfig, ARC_TESTNET);
-  const { blockNumber } = await arcClient.getTransactionReceipt({ hash: sentHash });
-  const sentAtMs = Number((await arcClient.getBlock({ blockNumber })).timestamp) * 1000;
+  let sentAtMs: number | undefined;
   for (;;) {
     if (await isNonceUsed(destinationClient, message.nonce)) {
       const delivery = await findDeliveryOf(asset, chain, message, wagmiConfig);
@@ -259,10 +278,17 @@ async function deliverRemoteDeploy(
       }
       return delivery;
     }
-    if (isForwarding(message) && !retrying && Date.now() - sentAtMs < forwardTimeoutMs) {
-      await sleep(pollIntervalMs);
-      message = await waitForAttestation(iris, route, sentHash, pollIntervalMs);
-      continue;
+    if (isForwarding(message) && !retrying) {
+      if (sentAtMs === undefined) {
+        const arcClient = publicFor(wagmiConfig, ARC_TESTNET);
+        const blockNumber = await remoteDeployBlock(arcClient, asset, chain);
+        sentAtMs = Number((await arcClient.getBlock({ blockNumber })).timestamp) * 1000;
+      }
+      if (Date.now() - sentAtMs < forwardTimeoutMs) {
+        await sleep(pollIntervalMs);
+        message = await waitForAttestation(iris, route, sentHash, pollIntervalMs);
+        continue;
+      }
     }
     // Null when Circle delivered it meanwhile, which the next pass finds.
     const sent = await sendDelivery(route, message, wagmiConfig);
@@ -283,7 +309,7 @@ export async function sendSetupStep(
   checkCanSetUp(asset, chain);
   const step = setupStepsOn(chain)[stepIndex];
   if (step.kind === "deliver") return deliverRemoteDeploy(asset, chain, wagmiConfig, iris, options);
-  if (step.kind === "deploy-remote") return sendRemoteDeploy(asset, chain, wagmiConfig, iris);
+  if (step.kind === "deploy-remote") return sendRemoteDeploy(asset, chain, wagmiConfig, iris, options);
   const wallet = await issuerWallet(asset, ARC_TESTNET, wagmiConfig);
   const { request } = await publicFor(wagmiConfig, ARC_TESTNET).simulateContract({
     account: wallet.account,
@@ -320,7 +346,7 @@ function findDeployEvent(client: PublicClient, asset: SavedAsset, fromBlock: big
 }
 
 // The remote deploy to the chain, sent on Arc from the block on.
-function findRemoteDeployEvent(client: PublicClient, asset: SavedAsset, chain: Chain, fromBlock: bigint) {
+function findRemoteDeployEvent(client: PublicClient, asset: SavedAsset, chain: Chain, fromBlock: bigint, hash?: Hash) {
   return findInWindows(client, ARC_TESTNET, fromBlock, async (from, to) => {
     const logs = await client.getLogs({
       address: CROSS_CHAIN_TOKEN_SERVICE,
@@ -329,9 +355,10 @@ function findRemoteDeployEvent(client: PublicClient, asset: SavedAsset, chain: C
       fromBlock: from,
       toBlock: to,
     });
-    return logs
-      .filter((log) => isTokenLog(asset, log) && log.args.destinationDomain === chain.cctpDomain)
-      .map((log) => log.transactionHash);
+    return logs.filter(
+      (log) => isTokenLog(asset, log) && log.args.destinationDomain === chain.cctpDomain &&
+        (hash === undefined || log.transactionHash.toLowerCase() === hash.toLowerCase()),
+    );
   });
 }
 
@@ -342,14 +369,30 @@ async function savedBlock(client: PublicClient, asset: SavedAsset) {
   return blockAtOrBefore(savedAt, latest, async (blockNumber) => (await client.getBlock({ blockNumber })).timestamp);
 }
 
+// Some Arc RPCs keep old logs after the transaction receipt is no longer available. The asset
+// was saved before the launch, so its creation block is still a safe start for the log search.
+async function launchSearchBlock(client: PublicClient, asset: SavedAsset) {
+  const receipt = await findReceipt(client, setupOn(asset, ARC_TESTNET.id).transactions[0]);
+  return receipt?.blockNumber ?? savedBlock(client, asset);
+}
+
+async function remoteDeployBlock(client: PublicClient, asset: SavedAsset, chain: Chain) {
+  const hash = remoteDeployOf(asset, chain);
+  const receipt = await findReceipt(client, hash);
+  if (receipt) return receipt.blockNumber;
+  const event = await findRemoteDeployEvent(client, asset, chain, await launchSearchBlock(client, asset), hash);
+  if (!event) throw new Error(`Couldn't find ${asset.symbol}'s remote deployment to ${chain.name} on Arc. Try again in a moment.`);
+  return event.blockNumber;
+}
+
 function notFoundError(step: SetupStep) {
   return new Error(
     `${step.label} on ${step.network.name} is done onchain, but we couldn't find its transaction to save. Try again in a minute.`,
   );
 }
 
-// The transaction of a step that landed onchain but was never saved, even locally. Null when it
-// didn't land, so it's sent.
+// The transaction of a step that landed onchain, even if its original hash was never saved or
+// changed. Null when no evidence of it has landed yet.
 async function findLandedStep(asset: SavedAsset, step: SetupStep, wagmiConfig: Config, iris: SetupIris) {
   const deployed = (await findTokenManager(publicFor(wagmiConfig, step.chain), asset.crossChainId)) !== null;
   if (step.kind === "deliver") {
@@ -359,9 +402,6 @@ async function findLandedStep(asset: SavedAsset, step: SetupStep, wagmiConfig: C
     if (!delivery) throw notFoundError(step);
     return delivery;
   }
-  // A step the wallet sent that's still pending isn't in the logs yet, and sending again could
-  // pay twice.
-  await checkNothingPending(wagmiConfig, ARC_TESTNET, asset.issuer, "this setup step");
   const client = publicFor(wagmiConfig, ARC_TESTNET);
   if (step.kind === "deploy") {
     if (!deployed) return null;
@@ -370,10 +410,9 @@ async function findLandedStep(asset: SavedAsset, step: SetupStep, wagmiConfig: C
     return deploy;
   }
   // A remote deploy leaves nothing on Arc but its event, and it may not be delivered yet.
-  const arcDeploy = await client.getTransactionReceipt({ hash: setupOn(asset, ARC_TESTNET.id).transactions[0] });
-  const sent = await findRemoteDeployEvent(client, asset, step.chain, arcDeploy.blockNumber);
+  const sent = await findRemoteDeployEvent(client, asset, step.chain, await launchSearchBlock(client, asset));
   if (!sent && deployed) throw notFoundError(step);
-  return sent;
+  return sent?.transactionHash ?? null;
 }
 
 // The token's address on the chain, once its last step has landed.
@@ -394,26 +433,47 @@ async function finishSetupStep(
   transactionHash: Hash,
   wagmiConfig: Config,
   records: SetupRecords,
+  iris: SetupIris,
 ) {
   const steps = setupStepsOn(chain);
   const step = steps[stepIndex];
   const client = publicFor(wagmiConfig, step.network);
-  let receipt;
+  let receipt: TransactionReceipt | null;
   try {
     receipt = await waitForSent(client, transactionHash);
   } catch (error) {
-    if (!(error instanceof ReplacedError)) throw error;
-    await records.saveProgress(asset.id, chain.id, stepIndex, "reverted", transactionHash, null);
-    throw new Error(`${error.message} You can try ${step.label} again.`, { cause: error });
+    if (error instanceof ReplacedError) {
+      await records.saveProgress(asset.id, chain.id, stepIndex, "reverted", transactionHash, null);
+      throw new Error(`${error.message} You can try ${step.label} again.`, { cause: error });
+    }
+    if (!(error instanceof WaitForTransactionReceiptTimeoutError)) throw error;
+    receipt = null;
   }
-  if (receipt.status !== "success") {
+  if (receipt && receipt.status !== "success") {
     await records.saveProgress(asset.id, chain.id, stepIndex, "reverted", receipt.transactionHash, null);
     // The wallet's delivery reverts when Circle's landed first. The next pass saves Circle's.
     if (step.kind === "deliver" && (await findTokenManager(publicFor(wagmiConfig, chain), asset.crossChainId))) return;
     throw new Error(`${step.label} on ${step.network.name} reverted, so you can try again.`);
   }
+  // A speed-up can land under another hash before a reload, leaving viem unable to find the old
+  // transaction or its replacement. A matching deploy or delivery already proves it landed.
+  const confirmedHash = receipt?.transactionHash ?? (await findLandedStep(asset, step, wagmiConfig, iris));
+  if (!confirmedHash) {
+    try {
+      await client.getTransaction({ hash: transactionHash });
+    } catch (error) {
+      if (!(error instanceof TransactionNotFoundError)) throw error;
+      await checkNothingPending(wagmiConfig, step.network, asset.issuer, "this setup step");
+      await records.saveProgress(asset.id, chain.id, stepIndex, "reverted", transactionHash, null);
+      throw new Error(
+        `${step.label} was not found on ${step.network.name}. Check your wallet activity before using Resume setup to retry.`,
+        { cause: error },
+      );
+    }
+    throw new Error(`${step.label} is still waiting for confirmation on ${step.network.name}. Try again in a moment.`);
+  }
   const tokenAddress = stepIndex === steps.length - 1 ? await deployedToken(asset, chain, wagmiConfig) : null;
-  await records.saveProgress(asset.id, chain.id, stepIndex, "confirmed", receipt.transactionHash, tokenAddress);
+  await records.saveProgress(asset.id, chain.id, stepIndex, "confirmed", confirmedHash, tokenAddress);
 }
 
 // A step sent before a reload cut off its save. Not the reverted one already saved, which a
@@ -435,8 +495,13 @@ async function startSetupStep(
   options: SetupOptions,
 ) {
   const step = setupStepsOn(chain)[stepIndex];
+  const unsaved = unsavedStepOf(asset, chain, stepIndex, records);
+  if (!unsaved && step.kind !== "deliver") {
+    // A pending transaction won't be in the logs yet, so check before looking for it or resending.
+    await checkNothingPending(wagmiConfig, ARC_TESTNET, asset.issuer, "this setup step");
+  }
   const transactionHash =
-    unsavedStepOf(asset, chain, stepIndex, records) ??
+    unsaved ??
     (await findLandedStep(asset, step, wagmiConfig, iris)) ??
     (await sendSetupStep(asset, chain, stepIndex, wagmiConfig, iris, options));
   records.rememberUnsaved(asset.id, chain.id, stepIndex, transactionHash);
@@ -474,7 +539,7 @@ export async function continueSetup(
       sent?.state === "pending"
         ? sent.transactionHash
         : await startSetupStep(asset, chain, stepIndex, wagmiConfig, records, iris, options);
-    await finishSetupStep(asset, chain, stepIndex, transactionHash, wagmiConfig, records);
+    await finishSetupStep(asset, chain, stepIndex, transactionHash, wagmiConfig, records, iris);
   }
 }
 
@@ -489,8 +554,8 @@ export async function estimateLaunchCost(issuer: Address, config: AssetConfig, w
   return gas * fees.maxFeePerGas;
 }
 
-// What enabling the chain costs, in Arc's USDC: Circle's fee and Arc's gas. Circle's delivery is
-// in the fee. Only a delivery the wallet makes itself costs the chain's own gas token.
+// The Arc fee and gas, and whether the quote includes Circle's delivery.
 export async function estimateNetworkCost(asset: SavedAsset, chain: Chain, wagmiConfig: Config, iris: SetupIris) {
-  return (await remoteDeployCost(asset, chain, wagmiConfig, iris)).total;
+  const { total, quote } = await remoteDeployCost(asset, chain, wagmiConfig, iris);
+  return { total, forwarded: quote.forwarded };
 }
