@@ -2,6 +2,10 @@
 
 Launch and manage a token on Arc Testnet, then transfer it to other test networks with [CCTP for non-USDC assets](https://developers.circle.com/cctp/expanded-assets). Tokens use CCTP's [native token deployment](https://developers.circle.com/cctp/expanded-assets/quickstarts/deploy-native-crosschain-token): the issuer pays in USDC on Arc to launch the token and to deploy it on other networks. This [Next.js](https://nextjs.org/docs) sample uses [Supabase](https://supabase.com/docs) and a browser wallet to demonstrate token deployment, minting, and cross-chain transfers. Choose a community token or a real-world asset demo token.
 
+<a href="https://studio.arc.io/app?prompt=Clone%20the%20GitHub%20repo%20https%3A%2F%2Fgithub.com%2Fcirclefin%2Farc-asset-issuer%20and%20help%20me%20run%20it%20locally%2C%20then%20walk%20me%20through%20how%20it%20works.">
+  <img src="public/try-it-on-arc-studio.png" alt="Try it on Arc Studio" width="183" height="38">
+</a>
+
 ![The My assets page, with community tokens and real-world assets](public/screenshot.png)
 
 ## Table of Contents
